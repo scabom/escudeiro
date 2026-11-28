@@ -1,5 +1,29 @@
 # Histórico de versões
 
+## 1.1.0
+
+O Escudeiro ganha um jeito de rodar num **computador com Linux** (motor Codex), mais trancado que o
+do Mac, e a ponte do Codex fica mais robusta.
+
+### Novo
+- **`linux/`**: instalador (`instalar-agente.sh preparar|ligar <nome>`) e guia (`INSTALAR-LINUX.md`).
+  Cada agente vive em duas contas: `ponte-<nome>` (só ela lê o `ponte.env` com o token e a chave da
+  Groq) e `agente-<nome>` (roda o Codex, sem `sudo`, sem ler a ponte nem as outras pessoas). O
+  `preparar` já batiza o agente (`--agente`, `--dono`, `--personalidade`). Um ou mais agentes por
+  máquina. O serviço liga sozinho com o computador e espera a internet no boot.
+- **O agente manda arquivos pelo Telegram** (só no Linux): grava em `saida/` e escreve
+  `[[ENVIAR: nome]]` na resposta. A ponte só manda arquivo comum, da conta do agente, criado na própria
+  resposta, até 50 MB. No Mac fica desligado (ponte e agente na mesma conta).
+
+### Ponte do Codex (0.7.0)
+- Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela.
+- Registro com uma mensagem por linha (texto de fora não imita linhas da ponte).
+- Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
+- `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).
+
+### Manual do agente
+- Item 12 da ponte: como mandar arquivo (só quando o dono pedir) e as ferramentas de PDF/Word.
+
 ## 1.0.1
 
 Versão de consertos, depois de uma revisão de segurança e de funcionamento

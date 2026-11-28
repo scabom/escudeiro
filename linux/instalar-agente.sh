@@ -1,0 +1,267 @@
+#!/bin/bash
+# =============================================================================
+#  Instala um agente do Escudeiro (motor Codex) num Linux, com DUAS contas:
+#    ponte-<nome>   roda a ponte; é a única que lê o ponte.env (token, Groq)
+#    agente-<nome>  roda o Codex; não lê nada da ponte, não tem sudo
+#  A ponte chama o Codex como agente-<nome> (regra do sudo só para isso).
+#
+#  Uso (na conta de administrador, dentro da pasta extraída do pacote):
+#    sudo bash linux/instalar-agente.sh preparar <nome> --agente Aurora --dono Ana \
+#         [--personalidade "Aurora é calma e direta..."]   cria contas, pastas e batiza
+#    (cola o token no ponte.env, faz o login do Codex, teste e pareamento)
+#    sudo bash linux/instalar-agente.sh ligar <nome>      tranca e liga sozinho
+#
+#  Pode rodar de novo: o que já existe é conferido, não apagado. O ponte.env e
+#  a pasta do agente (a memória) nunca são sobrescritos. Na pasta do agente o
+#  root só mexe na PRIMEIRA vez (quando ela ainda não existe): depois quem
+#  manda nela é o agente, e o root não segue caminhos que o agente controla.
+# =============================================================================
+set -euo pipefail
+
+erro() { echo "❌ $*" >&2; exit 1; }
+ok() { echo "✅ $*"; }
+
+[ "$(id -u)" = 0 ] || erro "rode com sudo: sudo bash $0 $*"
+ACAO="${1:-}"; NOME="${2:-}"
+[[ "$ACAO" =~ ^(preparar|ligar)$ ]] || erro "uso: sudo bash $0 preparar <nome> --agente <Nome> --dono <Nome> | ligar <nome>"
+[[ "$NOME" =~ ^[a-z][a-z0-9]{1,15}$ ]] || erro "nome inválido: de 2 a 16 letras minúsculas e números, começando por letra, sem acento e sem espaço"
+
+# Batismo (só usado quando a pasta do agente ainda não existe).
+AG_NOME=""; DONO=""; PERS="Calmo, direto e gentil. Explica sem complicar e pergunta antes de mexer no que é importante."
+shift 2 || true
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --agente) AG_NOME="${2:-}"; shift 2 ;;
+    --dono) DONO="${2:-}"; shift 2 ;;
+    --personalidade) PERS="${2:-}"; shift 2 ;;
+    *) erro "opção desconhecida: $1" ;;
+  esac
+done
+PACOTE="$(cd "$(dirname "$0")/.." && pwd)"
+PONTE="ponte-$NOME"; AGENTE="agente-$NOME"
+DIR="/opt/ponte-$NOME"; CASA="/home/$AGENTE"; PASTA="$CASA/agente"
+ENTRADA="/var/lib/entrada-$NOME"
+NODE="$(command -v node || true)"
+
+# Regras do sudo de uma conta, em inglês fixo (LC_ALL=C). Sai "NENHUMA", as
+# linhas de regra, ou "ERRO" (consulta falhou = na dúvida, tem poder).
+regras_sudo() {
+  local out rc=0
+  # A negativa explícita vale com qualquer código de saída (no Ubuntu 26.04 é 0;
+  # outras versões do sudo saem com 1); qualquer outra falha continua ERRO.
+  out="$(LC_ALL=C sudo -l -U "$1" 2>&1)" || rc=$?
+  if grep -qE "^User [^ ]+ is not allowed to run sudo" <<<"$out"; then echo NENHUMA
+  elif [ "$rc" != 0 ]; then echo ERRO
+  elif grep -q "may run the following" <<<"$out"; then grep -E '^[[:space:]]+\(' <<<"$out" || echo ERRO
+  else echo ERRO; fi
+}
+# Poderes de administrador: grupos conhecidos, UID 0 ou qualquer regra do sudo.
+tem_poder() {
+  id -Gn "$1" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|root' && return 0
+  [ "$(id -u "$1" 2>/dev/null)" = 0 ] && return 0
+  [ "$(regras_sudo "$1")" = NENHUMA ] || return 0
+  return 1
+}
+
+acha_codex() {
+  for c in /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/lib/node_modules/@openai/codex/bin/codex.js; do
+    [ -f "$c" ] && { echo "$c"; return 0; }
+  done
+  return 0
+}
+
+if [ "$ACAO" = preparar ]; then
+  # ── O que precisa estar instalado ─────────────────────────────────────────
+  [ -n "$NODE" ] || erro "falta o Node: sudo apt install -y nodejs npm"
+  command -v bwrap >/dev/null || erro "falta a cerca do Codex: sudo apt install -y bubblewrap"
+  CODEX_JS="$(acha_codex)"
+  [ -n "$CODEX_JS" ] || erro "falta o Codex: sudo npm install -g @openai/codex@0.172.0"
+  [ -f "$PACOTE/codex/ponte/ponte.mjs" ] && [ -d "$PACOTE/modelo" ] && [ -f "$PACOTE/ferramentas/gerar-manuais.py" ] \
+    || erro "rode de dentro da pasta do Escudeiro (não achei codex/ponte/, modelo/ e ferramentas/gerar-manuais.py)"
+  command -v python3 >/dev/null || erro "falta o Python 3: sudo apt install -y python3"
+
+  # ── As duas contas ───────────────────────────────────────────────────────
+  id "$PONTE" >/dev/null 2>&1 || useradd --system --create-home --home-dir "/var/lib/$PONTE" --shell /usr/sbin/nologin "$PONTE"
+  NOVA_CONTA=0
+  if ! id "$AGENTE" >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash "$AGENTE"
+    passwd -l "$AGENTE" >/dev/null   # sem senha: ninguém entra nela pela tela
+    NOVA_CONTA=1
+  fi
+  [ "$(getent passwd "$AGENTE" | cut -d: -f6)" = "$CASA" ] || erro "a conta $AGENTE já existe com outra pasta pessoal; escolha outro nome"
+  # A ponte pode ter UMA regra do sudo: a nossa, para agir como o agente. Qualquer outra = poder demais.
+  R_PONTE="$(regras_sudo "$PONTE")"
+  if id -Gn "$PONTE" | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|root' || [ "$(id -u "$PONTE")" = 0 ] \
+     || [ "$R_PONTE" = ERRO ] || { [ "$R_PONTE" != NENHUMA ] && grep -vqE "^[[:space:]]+\($AGENTE\) NOPASSWD: ALL\$" <<<"$R_PONTE"; }; then
+    erro "a conta $PONTE tem poderes de administrador (grupo ou regra do sudo além da nossa); tire antes de seguir"
+  fi
+  tem_poder "$AGENTE" && erro "a conta $AGENTE tem poderes de administrador (grupo ou regra do sudo); tire antes de seguir"
+  usermod -aG "$AGENTE" "$PONTE"     # a ponte entra na pasta do agente (lê a memória)
+  # /home é do root: o agente não troca a própria casa por um atalho. Mesmo assim, confere antes do chmod.
+  [ -d "$CASA" ] && [ ! -L "$CASA" ] && [ "$(stat -c %U "$CASA")" = "$AGENTE" ] || erro "$CASA não é uma pasta comum da conta $AGENTE"
+  chmod 750 "$CASA"
+  ok "contas $PONTE (ponte) e $AGENTE (agente), sem poderes de administrador"
+
+  # ── Pastas pessoais fechadas: a do agente e a de quem está instalando ────
+  [ -n "${SUDO_USER:-}" ] && [ -d "/home/$SUDO_USER" ] && [ ! -L "/home/$SUDO_USER" ] && chmod o-rwx "/home/$SUDO_USER"
+  for h in /home/agente-*; do [ -d "$h" ] && [ ! -L "$h" ] && chmod o-rwx "$h"; done
+  ok "pastas pessoais fechadas para as outras contas"
+
+  # ── A regra do sudo: a ponte (e só ela) age como o agente ───────────────
+  # umask 0027: o que o Codex cria (a resposta, a memória) fica legível pelo
+  # grupo do agente, onde está a ponte. !use_pty: sem terminal de mentira no meio.
+  SUD="/etc/sudoers.d/ponte-$NOME"
+  printf 'Defaults:%s !use_pty, umask=0027, umask_override\n%s ALL=(%s) NOPASSWD: ALL\n' "$PONTE" "$PONTE" "$AGENTE" > "$SUD.tmp"
+  chmod 440 "$SUD.tmp"
+  visudo -cf "$SUD.tmp" >/dev/null || { rm -f "$SUD.tmp"; erro "a regra do sudo saiu inválida"; }
+  mv "$SUD.tmp" "$SUD"
+  ok "regra do sudo em $SUD"
+
+  # ── A ponte em /opt (do root; a conta da ponte só lê) ────────────────────
+  install -d -o root -g root -m 755 "$DIR"
+  install -o root -g root -m 644 "$PACOTE/codex/ponte/ponte.mjs" "$PACOTE/codex/ponte/VERSAO" "$PACOTE/codex/ponte/ponte.env.exemplo" "$DIR/"
+  install -d -o "$PONTE" -g "$PONTE" -m 700 "$DIR/estado"
+  install -d -o "$PONTE" -g "$AGENTE" -m 730 "$DIR/respostas"
+  if [ ! -f "$DIR/ponte.env" ]; then
+    sed -e "s#^PASTA_AGENTE=.*#PASTA_AGENTE=$PASTA#" -e "s#^CONTA_AGENTE=.*#CONTA_AGENTE=$AGENTE#" \
+        -e "s#^CODEX_JS=.*#CODEX_JS=$CODEX_JS#" -e "s#^PASTA_ENTRADA=.*#PASTA_ENTRADA=$ENTRADA#" \
+      "$PACOTE/codex/ponte/ponte.env.exemplo" > "$DIR/ponte.env"
+  else
+    # Instalação de antes da caixa de entrada externa: o valor que VALE é o da
+    # ponte (mesmo leitor: a última linha, espaços e aspas). Vazio → migra.
+    ATUAL="$("$NODE" -e '
+      const fs=require("fs");let v="";
+      for (const l of fs.readFileSync(process.argv[1],"utf8").split(/\r?\n/)) {
+        const m=l.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/); if (m && m[1]==="PASTA_ENTRADA") v=m[2].replace(/^"(.*)"$/,"$1"); }
+      process.stdout.write(v);' "$DIR/ponte.env")" || erro "não consegui ler $DIR/ponte.env (nada foi mudado)"
+    if [ -z "$ATUAL" ]; then
+      # Arquivo novo criado já fechado (0600, mktemp), no mesmo diretório; só
+      # troca o original se tudo foi lido e gravado. O resto fica como está.
+      NOVO="$(mktemp "$DIR/.ponte.env.XXXXXX")" || erro "não consegui criar o arquivo provisório em $DIR"
+      # Interrompido no meio (Ctrl+C, erro)? O provisório é apagado na saída.
+      trap 'rm -f "$NOVO"' EXIT
+      if awk '!/^[[:space:]]*PASTA_ENTRADA[[:space:]]*=/' "$DIR/ponte.env" > "$NOVO" \
+         && echo "PASTA_ENTRADA=$ENTRADA" >> "$NOVO" && chown root:"$PONTE" "$NOVO" && chmod 640 "$NOVO" \
+         && mv -f "$NOVO" "$DIR/ponte.env"; then
+        trap - EXIT
+      else rm -f "$NOVO"; trap - EXIT; erro "não consegui atualizar $DIR/ponte.env (o original ficou como estava)"; fi
+    fi
+  fi
+  chown root:"$PONTE" "$DIR/ponte.env"; chmod 640 "$DIR/ponte.env"
+  # Antes do pareamento, o acesso.json é da conta da ponte (o --parear grava nele).
+  [ -f "$DIR/acesso.json" ] || { echo '{"permitidos":[]}' > "$DIR/acesso.json"; chown "$PONTE":"$PONTE" "$DIR/acesso.json"; chmod 600 "$DIR/acesso.json"; }
+  ok "ponte em $DIR"
+
+  # ── Entrada (fotos e arquivos): fora da pasta do agente, pai do root ─────
+  install -d -o "$PONTE" -g "$AGENTE" -m 2750 "$ENTRADA"
+  ok "entrada em $ENTRADA (a ponte grava, o agente só lê)"
+
+  # ── A pasta do agente (a memória): o root só mexe se ela ainda não existe ─
+  if [ ! -e "$PASTA" ] && [ ! -L "$PASTA" ]; then
+    # O modelo é montado FORA da casa do agente (numa pasta do root), e quem
+    # cria a pasta e copia é a própria conta do agente: o root nunca escreve
+    # num caminho que o agente controla. O mkdir falha se a pasta já existir.
+    [ -n "$AG_NOME" ] && [ -n "$DONO" ] || erro "falta o batismo: preparar $NOME --agente <Nome do agente> --dono <Nome da pessoa>"
+    MODELO="$(mktemp -d /var/tmp/modelo-agente.XXXXXX)"
+    cp -r "$PACOTE/modelo/." "$MODELO/"
+    # Só o motor Codex no Linux: sai o manual do Claude Code e o áudio do Claude
+    # (aqui o áudio é da ponte, pela chave da Groq no ponte.env).
+    rm -f "$MODELO/CLAUDE.md" "$MODELO/audio.json.exemplo"
+    python3 "$PACOTE/ferramentas/gerar-manuais.py" --saida "$MODELO" --nome "$AG_NOME" --dono "$DONO" \
+      --personalidade "$PERS" --motor codex >/dev/null || { rm -rf "$MODELO"; erro "o batismo (gerar-manuais.py) falhou"; }
+    # O socorro com os comandos do Linux (já com o nome).
+    SOC="$(cat "$PACOTE/linux/SOCORRO.md")"
+    # Substituição entre aspas: no bash 5.2 um "&" sem aspas no nome viraria o texto achado.
+    SOC="${SOC//<nome>/"$NOME"}"; SOC="${SOC//\{\{NOME\}\}/"$AG_NOME"}"; SOC="${SOC//\{\{DONO\}\}/"$DONO"}"
+    printf '%s\n' "$SOC" > "$MODELO/SOCORRO.md"
+    rm -f "$MODELO/MANUAL-BASE.md"   # a fonte dos manuais fica no pacote, não na pasta do agente
+    chmod -R a+rX "$MODELO"
+    # Copia numa pasta provisória (da conta do agente) e só no fim dá o nome
+    # definitivo: uma cópia interrompida nunca vira "pasta do agente que já existe".
+    NOVA="$CASA/.agente-novo-$$"
+    sudo -u "$AGENTE" mkdir -m 2770 "$NOVA" || { rm -rf "$MODELO"; erro "não consegui criar a pasta provisória como $AGENTE"; }
+    sudo -u "$AGENTE" chmod 2770 "$NOVA"
+    sudo -u "$AGENTE" cp -r --no-preserve=mode,ownership "$MODELO/." "$NOVA/" || { rm -rf "$MODELO"; erro "não consegui copiar o modelo (apague $NOVA e rode de novo)"; }
+    rm -rf "$MODELO"
+    sudo -u "$AGENTE" mv -T "$NOVA" "$PASTA" || erro "não consegui dar o nome final a $PASTA (apague $NOVA e rode de novo)"
+    ok "pasta do agente criada em $PASTA"
+  else
+    [ -d "$PASTA" ] && [ ! -L "$PASTA" ] || erro "$PASTA existe mas não é uma pasta comum; confira à mão antes de seguir"
+    ok "pasta do agente já existe em $PASTA (não mexi nela)"
+  fi
+
+  # ── O serviço que liga sozinho (fica desligado até o "ligar") ───────────
+  cat > "/etc/systemd/system/ponte-$NOME.service" <<EOF
+[Unit]
+Description=Ponte do agente ($NOME)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$PONTE
+WorkingDirectory=$DIR
+# No boot o Wi-Fi pode demorar mais que o "rede pronta" do sistema: espera até
+# ~2 min o endereço do Telegram responder (cada consulta limitada a 3 s) e depois
+# liga de qualquer jeito. TimeoutStartSec com folga para a espera não ser cortada.
+ExecStartPre=/bin/sh -c "for i in \$\$(seq 1 24); do timeout 3 getent hosts api.telegram.org >/dev/null 2>&1 && exit 0; sleep 2; done; exit 0"
+TimeoutStartSec=300
+ExecStart=$NODE $DIR/ponte.mjs
+Restart=always
+RestartSec=60
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  ok "serviço ponte-$NOME criado (ainda desligado)"
+  echo
+  echo "Próximos passos (Parte 4 do guia):"
+  echo "  1. sudo nano $DIR/ponte.env   → cole o token e o nome do agente"
+  echo "  2. sudo -iu $AGENTE codex login --device-auth"
+  echo "  3. teste e pareamento (Parte 6); depois: sudo bash $0 ligar $NOME"
+  exit 0
+fi
+
+# ── ligar: tranca o acesso.json e liga o serviço ───────────────────────────
+[ -f "$DIR/ponte.mjs" ] || erro "rode primeiro: sudo bash $0 preparar $NOME --agente <Nome> --dono <Nome>"
+"$NODE" -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(!Array.isArray(d.permitidos)||!d.permitidos.some(x=>/^-?\d+$/.test(String(x))))process.exit(1)' "$DIR/acesso.json" \
+  || erro "ninguém pareado ainda: rode o pareamento (Parte 6.2 do guia) antes"
+# As contas de novo (alguém pode ter mexido depois do preparar).
+tem_poder "$AGENTE" && erro "a conta $AGENTE ganhou poderes de administrador (grupo ou regra do sudo); tire antes de ligar"
+R_PONTE="$(regras_sudo "$PONTE")"
+if [ "$(id -u "$PONTE" 2>/dev/null || echo 0)" = 0 ] || id -Gn "$PONTE" | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|root' || [ "$R_PONTE" = ERRO ] || grep -vqE "^[[:space:]]+\($AGENTE\) NOPASSWD: ALL\$" <<<"$R_PONTE"; then
+  erro "a conta $PONTE tem poderes além da regra da ponte; confira /etc/sudoers.d e os grupos dela"
+fi
+chown root:"$PONTE" "$DIR/acesso.json"; chmod 640 "$DIR/acesso.json"
+chown root:root "$DIR" "$DIR/ponte.mjs" "$DIR/VERSAO"; chmod 755 "$DIR"; chmod 644 "$DIR/ponte.mjs" "$DIR/VERSAO"
+systemctl stop "ponte-$NOME.service" 2>/dev/null || true
+sudo -u "$PONTE" "$NODE" "$DIR/ponte.mjs" --conferir || erro "a conferência falhou: leia a mensagem acima"
+systemctl enable "ponte-$NOME.service" >/dev/null 2>&1
+# Pronto de verdade = ESTA partida do serviço (o InvocationID do systemd, sem
+# depender do relógio) escreveu "PONTE-PRONTA" (a 1ª busca no Telegram deu
+# certo: token, Groq, sem 409/401) e continua no ar.
+systemctl restart "ponte-$NOME.service"
+INV="$(systemctl show -p InvocationID --value "ponte-$NOME.service")"
+[ -n "$INV" ] || erro "não consegui identificar a partida do serviço: systemctl status ponte-$NOME"
+# Prazo do instalador para confirmar a prontidão: 8 min. No pior caso a checagem da Groq tenta
+# 3 vezes (até ~4 min), mais a versão do Codex e as checagens locais, num computador antigo; a 1ª
+# busca no Telegram é curta.
+for _ in $(seq 1 160); do
+  sleep 3
+  NOVAS="$(journalctl _SYSTEMD_INVOCATION_ID="$INV" --no-pager -o cat 2>&1)" || erro "não consegui ler o registro do serviço: $NOVAS"
+  # Parada = a linha que a própria ponte escreve ao parar (começa com "❌ "), não um ❌ no meio de texto.
+  if grep -qE '^❌ ' <<<"$NOVAS"; then grep -A1 -E '^❌ ' <<<"$NOVAS" | tail -2; erro "a ponte parou: leia as linhas acima (e o SOCORRO.md)"; fi
+  # A partida mudou (o serviço reiniciou antes de ficar pronto) = ela parou no meio.
+  [ "$(systemctl show -p InvocationID --value "ponte-$NOME.service")" = "$INV" ] \
+    || erro "a ponte reiniciou antes de ficar pronta: journalctl -u ponte-$NOME -n 30"
+  # Só a linha da própria ponte: "[hora] PONTE-PRONTA: ..." no começo (um caminho
+  # com esse texto no meio de outra linha não conta).
+  if grep -qE '^\[[^]]*\] PONTE-PRONTA: ' <<<"$NOVAS"; then
+    sleep 2
+    systemctl is-active --quiet "ponte-$NOME.service" && [ "$(systemctl show -p InvocationID --value "ponte-$NOME.service")" = "$INV" ] \
+      || erro "a ponte caiu logo depois de ligar: journalctl -u ponte-$NOME -n 30"
+    ok "ponte-$NOME ligada (e liga sozinha quando o computador ligar)"; exit 0
+  fi
+done
+erro "a ponte não ficou pronta em 8 minutos: journalctl -u ponte-$NOME -n 30"

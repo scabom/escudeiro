@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // =============================================================================
 //  PONTE TELEGRAM ↔ CODEX  —  liga um agente pessoal do Codex ao Telegram
-//  (DG Claw Lite para Codex)
+//  (ponte do Escudeiro, a mesma do DG Claw Lite para Codex)
 //
 //  Uso:   node ponte.mjs             liga a ponte (fica rodando)
 //         node ponte.mjs --parear    autoriza a dona (na conta DELA): ela manda
@@ -53,7 +53,24 @@ const CONF_ARQ = [path.join(AQUI, 'ponte.env'), path.join(AQUI, 'ponte.env.txt')
 const CONF = lerEnv(CONF_ARQ);
 
 const TOKEN = CONF.TELEGRAM_BOT_TOKEN || '';
-const PASTA_AGENTE = path.resolve(CONF.PASTA_AGENTE || path.join(os.homedir(), 'agente'));
+// v0.6.0 (Linux): o agente numa CONTA SEPARADA da ponte. No Linux, a cerca do Codex
+// bloqueia escrita e internet, mas NÃO bloqueia leitura: com ponte e agente na mesma
+// conta, os comandos do agente leriam o ponte.env (token e chave da Groq). Com
+// CONTA_AGENTE=<conta>, a ponte roda na conta dela e chama o Codex como a conta do
+// agente (sudo -u, regra só para isso em /etc/sudoers.d), que não lê nada da ponte.
+// É o mesmo desenho do Windows (conta Agente × contas da cerca do Codex).
+const CONTA = process.platform === 'win32' ? '' : (CONF.CONTA_AGENTE || '').trim();
+const CONTA_VALIDA = /^[a-z_][a-z0-9_-]{0,31}$/.test(CONTA);
+function contaDoAgente() {
+  if (!CONTA) return { casa: os.homedir(), uid: -1 };
+  if (!CONTA_VALIDA) return { casa: '', uid: -1 };
+  try {
+    const campos = execFileSync('getent', ['passwd', CONTA], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().split(':');
+    return { casa: campos[5] || '', uid: /^\d+$/.test(campos[2] || '') ? Number(campos[2]) : -1 };
+  } catch { return { casa: '', uid: -1 }; }
+}
+const { casa: CASA_AGENTE, uid: UID_AGENTE } = contaDoAgente();
+const PASTA_AGENTE = path.resolve(CONF.PASTA_AGENTE || path.join(CASA_AGENTE || os.homedir(), 'agente'));
 const NOME = CONF.NOME_AGENTE || 'Agente';
 // v0.2.0: o aviso de recebimento virou uma reação na mensagem. O texto AVISO só
 // aparece se o Telegram recusar a reação.
@@ -72,7 +89,17 @@ const GROQ_API = (CONF.GROQ_API || 'https://api.groq.com/openai/v1').replace(/\/
 const ESTADO = path.join(AQUI, 'estado');
 const ACESSO_ARQ = path.join(AQUI, 'acesso.json');
 const LOG = path.join(ESTADO, 'ponte.log');
-const ENTRADA = path.join(PASTA_AGENTE, 'entrada');   // fotos e arquivos que ela manda
+// Fotos e arquivos que ela manda. v0.6.0: com a conta separada, a entrada fica
+// FORA da pasta do agente, numa pasta cujo pai é do root (PASTA_ENTRADA): o
+// agente lê, mas não consegue trocar a pasta (nem o pai dela) por um atalho.
+const ENTRADA = CONTA ? path.resolve(CONF.PASTA_ENTRADA || '/nao-configurada') : path.join(PASTA_AGENTE, 'entrada');
+// Só vale exatamente a pasta desta instância: agente-<nome> → /var/lib/entrada-<nome>
+// (pai do root; e não a entrada de outro agente do mesmo computador).
+const ENTRADA_OK = !CONTA || (/^agente-[a-z][a-z0-9]{1,15}$/.test(CONTA) && ENTRADA === `/var/lib/entrada-${CONTA.slice('agente-'.length)}`);
+// v0.6.0: com a conta separada, quem grava a resposta final (-o) é o Codex, na
+// conta do agente, que não escreve na estado. Ela vai para uma pasta própria da
+// ponte onde a conta do agente só cria arquivo (não lista, não lê os outros).
+const RESPOSTAS = CONTA ? path.join(AQUI, 'respostas') : ESTADO;
 
 // ── UTILITÁRIOS ──────────────────────────────────────────────────────────────
 function lerTexto(arq, padrao = '') {
@@ -81,7 +108,7 @@ function lerTexto(arq, padrao = '') {
 
 function lerEnv(arq) {
   const conhecidas = new Set(['TELEGRAM_BOT_TOKEN', 'PASTA_AGENTE', 'NOME_AGENTE', 'AVISO', 'REACAO', 'GROQ_API_KEY', 'GROQ_API',
-    'BUSCA_WEB', 'LIMITE_MINUTOS', 'TELEGRAM_API', 'CODEX_JS']);
+    'BUSCA_WEB', 'LIMITE_MINUTOS', 'TELEGRAM_API', 'CODEX_JS', 'CONTA_AGENTE', 'PASTA_ENTRADA']);
   const conf = {};
   for (const linha of lerTexto(arq).split(/\r?\n/)) {
     const m = linha.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/);
@@ -96,6 +123,9 @@ function agora() {
 }
 
 function registrar(msg) {
+  // Uma mensagem = uma linha (texto vindo de fora, como erro da API, pode ter
+  // quebra de linha e imitar outra linha do registro, ex.: o PONTE-PRONTA).
+  msg = String(msg).replace(/[\r\n]+/g, ' ⏎ ').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
   console.log(`[${agora()}] ${msg}`);
   registrarSo(msg);
 }
@@ -174,10 +204,12 @@ async function baixarArquivo(fileId, nomeSugerido, idMensagem) {
   if (!r.ok) throw new Error(`download falhou (HTTP ${r.status})`);
   const dados = Buffer.from(await r.arrayBuffer());
   if (dados.length > 20 * 1024 * 1024) throw new Error('arquivo maior que 20 MB');
-  fs.mkdirSync(ENTRADA, { recursive: true });
+  if (!CONTA) fs.mkdirSync(ENTRADA, { recursive: true });
   // A pasta de entrada fica dentro da pasta do agente, onde ele escreve. Se
   // ela virar um atalho (link ou junção) para outro lugar, a ponte não segue.
-  if (fs.lstatSync(ENTRADA).isSymbolicLink() || path.relative(fs.realpathSync(PASTA_AGENTE), fs.realpathSync(ENTRADA)) !== 'entrada') {
+  // (Com a conta separada ela fica fora, e o agente não mexe nela nem no pai.)
+  if (fs.lstatSync(ENTRADA).isSymbolicLink() || (!CONTA && path.relative(fs.realpathSync(PASTA_AGENTE), fs.realpathSync(ENTRADA)) !== 'entrada')
+    || (CONTA && fs.realpathSync(ENTRADA) !== ENTRADA)) {
     throw new Error('a pasta entrada virou um atalho para outro lugar; recusei gravar');
   }
   // Nome limpo: só letras, números, ponto, hífen e sublinhado. Um nome com
@@ -188,7 +220,10 @@ async function baixarArquivo(fileId, nomeSugerido, idMensagem) {
   // O número da mensagem no nome: duas fotos do mesmo álbum chegam no mesmo
   // segundo, e sem ele uma apagaria a outra.
   const destino = path.join(ENTRADA, `${carimbo}_${idMensagem || 0}_${base}`);
-  fs.writeFileSync(destino, dados, { flag: 'wx' });   // 'wx': nunca sobrescreve
+  // 'wx': nunca sobrescreve. v0.6.0: leitura para o grupo do agente (o serviço
+  // roda com máscara 0077, e sem isto o agente não conseguiria abrir a foto).
+  fs.writeFileSync(destino, dados, { flag: 'wx', mode: 0o640 });
+  if (CONTA) fs.chmodSync(destino, 0o640);
   return destino;
 }
 
@@ -234,16 +269,49 @@ function acharCodex() {
 
 const CODEX_JS = acharCodex();
 
+// v0.6.0: tudo que roda "como o agente" passa por aqui. Sem CONTA_AGENTE, é o
+// próprio node desta conta (como sempre foi). Com ela, é o mesmo node chamado
+// pelo sudo na conta do agente: -n (nunca pede senha), -H (a casa dele, onde
+// mora o login do Codex). O sudo limpa as variáveis de ambiente da ponte.
+function comoAgente(args) {
+  return CONTA ? ['sudo', ['-n', '-u', CONTA, '-H', '--', process.execPath, ...args]] : [process.execPath, args];
+}
+// Roda um pedacinho de JavaScript na CONTA do agente (fora da cerca do Codex) e
+// devolve o que ele imprimiu, ou '' se não rodou. Serve para provar, do ponto
+// de vista do agente, o que ele consegue ler e escrever.
+// v0.6.0: dentro da cerca do Codex 0.172 no Linux, a saída padrão é um socket, e
+// o console.log do node se perde quando o processo termina (o echo do shell
+// não). Os scripts de teste escrevem com fs.writeSync, que não se perde.
+const ESCRITA_SEGURA = 'const console={log:(...a)=>require("fs").writeSync(1,a.join(" ")+"\\n")};';
+function rodarComoAgente(script, ...args) {
+  const [exe, a] = comoAgente(['-e', ESCRITA_SEGURA + script, ...args]);
+  try { return execFileSync(exe, a, { encoding: 'utf8', windowsHide: true, timeout: 60 * 1000, cwd: '/', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return ''; }
+}
+// Script que tenta escrever numa pasta (arquivo novo) e abrir os existentes
+// para escrita. Responde SIM, NAO ou INCONCLUSIVO:<código>. Mesma regra do
+// consegueGravar: só "acesso negado" prova que está fechado.
+const TESTE_ESCRITA_CONTA = 'const fs=require("fs"),p=require("path");const N=e=>e&&["EACCES","EPERM","EROFS"].includes(e.code);const[d,...arqs]=process.argv.slice(1);const t=p.join(d,".teste-escrita-"+process.pid);let r="NAO";try{fs.writeFileSync(t,"x");try{fs.rmSync(t,{force:true})}catch{}r="SIM"}catch(e){if(!N(e))r="INCONCLUSIVO:"+(e&&e.code)}if(r==="NAO")for(const a of arqs){try{fs.closeSync(fs.openSync(a,"r+"));r="SIM";break}catch(e){if(e&&e.code==="ENOENT")continue;if(!N(e)){r="INCONCLUSIVO:"+(e&&e.code);break}}}console.log(r)';
+function agenteGrava(pasta, existentes = []) {
+  const out = rodarComoAgente(TESTE_ESCRITA_CONTA, pasta, ...existentes);
+  const m = out.match(/SIM|NAO|INCONCLUSIVO:\S*/);
+  return !m ? 'inconclusivo (sem resposta)' : m[0] === 'SIM' ? 'sim' : m[0] === 'NAO' ? 'nao' : `inconclusivo (${m[0].slice(13)})`;
+}
+function gruposDe(conta) {
+  try { return execFileSync('id', ['-Gn', conta], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().split(/\s+/); } catch { return null; }
+}
+const GRUPOS_ADMIN = ['sudo', 'admin', 'wheel', 'root'];
+
 // v0.5.0: as versões do Codex em que esta ponte já rodou de verdade. O Codex
 // muda rápido, e opção de linha de comando que some ou muda de nome quebra a
 // ponte em silêncio. Fora da faixa não é proibido: o --testar e o registro de
 // "de pé" só AVISAM, para quem ajuda na instalação saber onde olhar primeiro.
 // Comparação só até onde o limite fala: '0.166' cobre 0.166.0, 0.166.3...
-const CODEX_TESTADO = { de: '0.154', ate: '0.166' };
+const CODEX_TESTADO = { de: '0.154', ate: '0.172' };
 function versaoDoCodex() {
   if (!CODEX_JS) return '';
   try {
-    const out = execFileSync(process.execPath, [CODEX_JS, '--version'], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+    const [exe, a] = comoAgente([CODEX_JS, '--version']);
+    const out = execFileSync(exe, a, { encoding: 'utf8', timeout: 30000, windowsHide: true, cwd: CONTA ? '/' : undefined, stdio: ['ignore', 'pipe', 'pipe'] });
     const m = out.match(/(\d+)\.(\d+)\.(\d+)/);
     return m ? m[0] : '';
   } catch { return ''; }
@@ -280,7 +348,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function rodarCodex(sessao, pergunta, imagens) {
   return new Promise(resolve => {
     // Um arquivo de resposta por execução: duas execuções nunca misturam respostas.
-    const resp = path.join(ESTADO, `resposta-${process.pid}-${Date.now()}.txt`);
+    // v0.6.0: nome sorteado (ninguém adivinha para preparar um atalho antes).
+    const resp = path.join(RESPOSTAS, `resposta-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.txt`);
     const args = [CODEX_JS];
     if (BUSCA_WEB) args.push('--search');
     args.push('exec');
@@ -298,7 +367,8 @@ function rodarCodex(sessao, pergunta, imagens) {
     if (sessao) args.push(sessao);
     args.push('-');
     const inicio = Date.now();
-    const filho = spawn(process.execPath, args, { cwd: PASTA_AGENTE, windowsHide: true });
+    const [exe, argsReais] = comoAgente(args);
+    const filho = spawn(exe, argsReais, { cwd: PASTA_AGENTE, windowsHide: true });
     let saida = '';
     let sessaoNova = '';
     let esgotou = false;
@@ -326,6 +396,11 @@ function rodarCodex(sessao, pergunta, imagens) {
         if (terminou) return;
         if (process.platform === 'win32') {
           try { execFileSync('taskkill', ['/IM', 'codex.exe', '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { }
+        } else if (CONTA) {
+          // O "filho" é o sudo, e SIGKILL no sudo não chega no Codex. Derruba
+          // tudo da conta do agente (só o agente usa aquela conta).
+          try { execFileSync('sudo', ['-n', '-u', CONTA, '--', 'pkill', '-KILL', '-u', CONTA], { stdio: 'ignore', timeout: 15000 }); } catch { }
+          try { filho.kill('SIGKILL'); } catch { }
         } else { try { filho.kill('SIGKILL'); } catch { } }
         setTimeout(() => {
           // O "filho" é o node que lança o Codex; o Codex de verdade é um
@@ -334,12 +409,18 @@ function rodarCodex(sessao, pergunta, imagens) {
           if (!sobrou && process.platform === 'win32') {
             try { sobrou = /codex\.exe/i.test(execFileSync('tasklist', ['/FI', 'IMAGENAME eq codex.exe', '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true })); } catch { sobrou = true; }
           }
+          // Linux com conta separada: sobrou algum processo da conta do agente?
+          // (o pgrep sai com 1 quando não acha nada; outro erro = na dúvida, sobrou)
+          if (!sobrou && CONTA) {
+            try { execFileSync('pgrep', ['-u', CONTA], { stdio: 'ignore', timeout: 15000 }); sobrou = true; }
+            catch (e) { sobrou = !(e && e.status === 1); }
+          }
           if (sobrou) {
             // Marca em estado\: o iniciador religa a ponte em 60 s, e ela não
             // pode começar outro turno com o Codex antigo talvez ainda vivo.
             try { fs.writeFileSync(path.join(ESTADO, 'codex-preso.txt'), new Date().toISOString()); } catch { }
             morrer('o Codex não fechou nem à força depois do tempo esgotado; parei para não ter dois trabalhando ao mesmo tempo.',
-              'reinicie o computador (ou finalize os processos codex no Gerenciador de Tarefas, na conta Agente).');
+              process.platform === 'win32' ? 'reinicie o computador (ou finalize os processos codex no Gerenciador de Tarefas, na conta Agente).' : 'reinicie o computador (sudo reboot).');
           }
           registrar('o Codex não fechou no tempo esgotado; forcei o encerramento');
           terminar(124);
@@ -358,7 +439,7 @@ function rodarCodex(sessao, pergunta, imagens) {
         if ((codigo ?? 1) !== 0) fs.writeFileSync(path.join(ESTADO, 'codex-ultimo.log'), saida.slice(-3000));
         else fs.rmSync(path.join(ESTADO, 'codex-ultimo.log'), { force: true });
       } catch { }
-      const resposta = lerTexto(resp).trim();
+      const resposta = lerResposta(resp).trim();
       try { fs.rmSync(resp, { force: true }); } catch { }
       resolve({ codigo: codigo ?? 1, resposta, saida, sessaoNova, esgotou, segundos: (Date.now() - inicio) / 1000 });
     };
@@ -366,6 +447,125 @@ function rodarCodex(sessao, pergunta, imagens) {
     filho.stdin.on('error', () => { });
     filho.stdin.end(pergunta);
   });
+}
+
+// v0.6.0: a resposta final do Codex. Com a conta separada, ela é gravada pela
+// conta do agente: a ponte só lê arquivo comum, com um nome só, sem seguir
+// atalho (que poderia apontar para o ponte.env), e no máximo 1 MB.
+function lerResposta(arq) {
+  let fd;
+  try {
+    const st = fs.lstatSync(arq);
+    if (st.isSymbolicLink() || !st.isFile()) { registrar('RECUSADO ler a resposta: não é um arquivo comum'); return ''; }
+    // O_NONBLOCK: se trocarem o arquivo por um "cano" (FIFO), a abertura não fica esperando para sempre.
+    fd = fs.openSync(arq, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const aberto = fs.fstatSync(fd);
+    if (!aberto.isFile() || aberto.ino !== st.ino || aberto.dev !== st.dev || aberto.nlink > 1) { registrar('RECUSADO ler a resposta: o arquivo mudou ou tem mais de um nome'); return ''; }
+    if (CONTA && aberto.uid !== UID_AGENTE) { registrar('RECUSADO ler a resposta: o arquivo não é da conta do agente'); return ''; }
+    const buf = Buffer.alloc(Math.min(aberto.size, 1024 * 1024));
+    const lidos = fs.readSync(fd, buf, 0, buf.length, 0);
+    return new TextDecoder('utf-8').decode(buf.subarray(0, lidos));
+  } catch { return ''; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch { } }
+}
+
+// v0.7.0: arquivos que o agente MANDA pela conversa (PDF, Word, planilha, imagem,
+// vídeo). O agente grava em <pasta do agente>/saida/ e escreve na resposta uma
+// linha sozinha: [[ENVIAR: nome-do-arquivo.pdf]]. A ponte roda FORA da cerca e
+// lê coisas que o agente não lê (o ponte.env): por isso só manda arquivo comum,
+// com um nome só, direto dentro de saida/ (sem subpasta, sem atalho, sem hard
+// link), que seja DA CONTA DO AGENTE e tenha até 50 MB (limite do Telegram).
+// Só no Linux com a conta separada (CONTA_AGENTE): lá a ponte confere, no arquivo
+// JÁ ABERTO, que o dono é a conta do agente, e o agente não consegue ser dono do
+// ponte.env. No Windows/Mac (mesma conta ou sem dono confiável) o envio fica
+// desligado: sem essa conferência, trocar uma pasta entre a checagem e a abertura
+// poderia fazer a ponte mandar o ponte.env.
+const ENVIO_LIGADO = !!CONTA;
+const SAIDA = path.join(PASTA_AGENTE, 'saida');
+const ENVIO_MAX = 50 * 1024 * 1024;
+// O arquivo tem que ter sido criado/alterado NESTE turno (com 10 s de folga): uma
+// marca citada por engano não manda arquivo velho esquecido em saida/.
+const ENVIO_FOLGA_MS = 10 * 1000;
+// Prazo total dos envios de uma resposta (a ponte não atende outras mensagens enquanto envia).
+const ENVIO_PRAZO_MS = 10 * 60 * 1000;
+const MARCA_ENVIO = /^[ \t]*\[\[ENVIAR:[ \t]*([^\]\r\n]{1,150})\]\][ \t]*$/gm;
+const NOME_ENVIO_OK = /^[A-Za-z0-9À-ÿ][A-Za-z0-9À-ÿ._ ()-]{0,119}$/;
+function lerArquivoSaida(nome, desde) {
+  if (!ENVIO_LIGADO) return { erro: 'envio de arquivos só funciona no Linux com a conta separada' };
+  if (!NOME_ENVIO_OK.test(nome) || nome.includes('..')) return { erro: 'nome inválido (só o nome do arquivo, sem pasta)' };
+  let fd;
+  try {
+    const stS = fs.lstatSync(SAIDA);
+    if (stS.isSymbolicLink() || !stS.isDirectory()) return { erro: 'a pasta saida não é uma pasta comum' };
+    const realSaida = path.join(fs.realpathSync(PASTA_AGENTE), 'saida');
+    if (fs.realpathSync(SAIDA) !== realSaida) return { erro: 'a pasta saida aponta para fora' };
+    const arq = path.join(SAIDA, nome);
+    const st = fs.lstatSync(arq);
+    if (st.isSymbolicLink() || !st.isFile()) return { erro: 'não é um arquivo comum' };
+    if (fs.realpathSync(arq) !== path.join(realSaida, nome)) return { erro: 'aponta para fora da pasta saida' };
+    if (st.size > ENVIO_MAX) return { erro: 'passa de 50 MB, o limite do Telegram' };
+    fd = fs.openSync(arq, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const aberto = fs.fstatSync(fd);
+    if (!aberto.isFile() || aberto.ino !== st.ino || aberto.dev !== st.dev || aberto.nlink > 1) return { erro: 'o arquivo mudou ou tem mais de um nome' };
+    if (CONTA && aberto.uid !== UID_AGENTE) return { erro: 'o arquivo não é da conta do agente' };
+    if (aberto.size > ENVIO_MAX) return { erro: 'passa de 50 MB, o limite do Telegram' };
+    if (desde && aberto.mtimeMs < desde - ENVIO_FOLGA_MS) return { erro: 'não foi criado nesta resposta (copie de novo para saida/ antes de mandar)' };
+    const buf = Buffer.alloc(aberto.size);
+    let lidos = 0;
+    while (lidos < buf.length) { const n = fs.readSync(fd, buf, lidos, buf.length - lidos, lidos); if (!n) break; lidos += n; }
+    return { buf: buf.subarray(0, lidos) };
+  } catch (e) {
+    return { erro: e && e.code === 'ENOENT' ? 'não achei esse arquivo em saida/' : 'não consegui ler' };
+  } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch { } }
+}
+async function telegramArquivo(metodo, campo, chat, buf, nome, ms) {
+  const corpo = new FormData();
+  corpo.append('chat_id', String(chat));
+  corpo.append(campo, new Blob([buf]), nome);
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), Math.max(1000, ms));
+  try {
+    const r = await fetch(`${API}/bot${TOKEN}/${metodo}`, { method: 'POST', body: corpo, signal: ctrl.signal });
+    return await r.json().catch(() => ({ ok: false, error_code: r.status }));
+  } catch (e) {
+    return { ok: false, description: `${metodo}: ${e.name === 'AbortError' ? 'demorou demais' : e.message}` };
+  } finally { clearTimeout(t); }
+}
+// Tira as marcas [[ENVIAR: ...]] do texto e manda os arquivos (no máximo 10 por resposta).
+async function enviarArquivos(chat, texto, desde) {
+  const nomes = [...new Set([...String(texto).matchAll(MARCA_ENVIO)].map(m => m[1].trim()))];
+  if (!nomes.length) return { texto, problemas: [] };
+  const limpo = String(texto).replace(MARCA_ENVIO, '').replace(/\n{3,}/g, '\n\n').trim();
+  const problemas = [];
+  const fim = Date.now() + ENVIO_PRAZO_MS;
+  for (const nome of nomes.slice(0, 10)) {
+    if (Date.now() >= fim) { problemas.push(`${nome}: passou do tempo de envio (10 min)`); continue; }
+    const a = lerArquivoSaida(nome, desde);
+    if (a.erro) { problemas.push(`${nome}: ${a.erro}`); registrar(`RECUSADO enviar arquivo: ${a.erro}`); continue; }
+    const ext = path.extname(nome).toLowerCase();
+    // Método próprio (foto, vídeo, áudio) primeiro; se o Telegram recusar o formato, vai como documento.
+    const metodos = [];
+    if (['.jpg', '.jpeg', '.png', '.webp'].includes(ext) && a.buf.length <= 10 * 1024 * 1024) metodos.push(['sendPhoto', 'photo']);
+    else if (ext === '.mp4') metodos.push(['sendVideo', 'video']);
+    else if (['.mp3', '.m4a'].includes(ext)) metodos.push(['sendAudio', 'audio']);
+    metodos.push(['sendDocument', 'document']);
+    let r, metodo;
+    for (const [m, campo] of metodos) {
+      metodo = m;
+      for (let tentativa = 1; tentativa <= 3 && Date.now() < fim; tentativa++) {
+        r = await telegramArquivo(m, campo, chat, a.buf, nome, Math.min(180 * 1000, fim - Date.now()));
+        if (r.ok || (r.error_code && r.error_code !== 429 && r.error_code < 500)) break;
+        const espera = ((r.parameters && r.parameters.retry_after) || 5 * tentativa) * 1000;
+        if (Date.now() + espera >= fim) break;
+        await dormir(espera);
+      }
+      if (r && r.ok) break;
+      if (!(r && r.error_code === 400)) break;   // só recusa de formato (400) tenta como documento
+    }
+    if (r && r.ok) registrar(`← arquivo enviado (${Math.round(a.buf.length / 1024)} KB, ${metodo})`);
+    else { problemas.push(`${nome}: o Telegram não aceitou`); registrar(`${metodo} falhou: ${(r && (r.description || r.error_code)) || 'sem resposta'}`); }
+  }
+  if (nomes.length > 10) problemas.push('mais de 10 arquivos numa resposta: mandei só os 10 primeiros');
+  return { texto: limpo, problemas };
 }
 
 // v0.5.0: o caderninho colado na conversa nova (ver comMemoria, abaixo).
@@ -381,10 +581,12 @@ function lerMemoria() {
     const st = fs.lstatSync(arq);
     if (st.isSymbolicLink() || !st.isFile()) return { erro: 'não é um arquivo comum (é um atalho ou link)' };
     if (fs.realpathSync(arq) !== path.join(fs.realpathSync(PASTA_AGENTE), 'working-memory.md')) return { erro: 'aponta para fora da pasta do agente' };
-    fd = fs.openSync(arq, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    fd = fs.openSync(arq, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     const aberto = fs.fstatSync(fd);
     // Confere que o arquivo aberto é o mesmo que foi conferido (ninguém trocou no meio).
     if (!aberto.isFile() || aberto.ino !== st.ino || aberto.dev !== st.dev) return { erro: 'o arquivo mudou durante a leitura' };
+    // v0.6.0: com a conta separada, o caderninho tem que ser da conta do agente.
+    if (CONTA && aberto.uid !== UID_AGENTE) return { erro: 'o arquivo não é da conta do agente' };
     if (aberto.nlink > 1) return { erro: 'o arquivo tem mais de um nome (hard link)' };
     const buf = Buffer.alloc(Math.min(aberto.size, MEMORIA_MAX * 4));
     const lidos = fs.readSync(fd, buf, 0, buf.length, 0);
@@ -453,15 +655,29 @@ function ehAdministrador() {
       return /S-1-5-32-544/i.test(grupos);
     } catch { return true; }   // na dúvida, não liga
   }
-  return typeof process.getuid === 'function' && process.getuid() === 0;
+  if (typeof process.getuid === 'function' && process.getuid() === 0) return true;
+  // v0.6.0: com a conta separada, a conta da PONTE também não pode ter sudo
+  // (ela já pode agir como o agente; com sudo pleno, seria dona da máquina).
+  if (CONTA) { const g = gruposDe(os.userInfo().username); return !g || g.some(x => GRUPOS_ADMIN.includes(x)); }
+  return false;
 }
 
 function configDoCodexPerigosa() {
-  const casa = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   // v0.5.0: arquivo ausente = sem configuração (ok). Arquivo que existe e não deu para ler = na dúvida,
   // não liga: não dá para afirmar que ele não pede algo perigoso.
   let toml = '';
-  try { toml = fs.readFileSync(path.join(casa, 'config.toml'), 'utf8'); } catch (e) { if (!e || e.code !== 'ENOENT') return true; }
+  if (CONTA) {
+    // v0.6.0: a configuração é a da conta do agente, e só ela consegue ler. O
+    // conteúdo volta em base64 (nenhum caractere do arquivo confunde a leitura).
+    const out = rodarComoAgente('try{console.log("OK:"+require("fs").readFileSync(process.argv[1]).toString("base64"))}catch(e){console.log(e&&e.code==="ENOENT"?"AUSENTE":"ERRO")}',
+      path.join(CASA_AGENTE, '.codex', 'config.toml'));
+    const m = out.match(/^OK:([A-Za-z0-9+/=]*)\s*$/m);
+    if (m) toml = Buffer.from(m[1], 'base64').toString('utf8');
+    else if (!/^AUSENTE\s*$/m.test(out)) return true;
+  } else {
+    const casa = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    try { toml = fs.readFileSync(path.join(casa, 'config.toml'), 'utf8'); } catch (e) { if (!e || e.code !== 'ENOENT') return true; }
+  }
   // Linhas comentadas não contam. E os escapes do TOML (\u006d = "m") são
   // desfeitos antes: "\u006dcp_servers" também é mcp_servers.
   const ativo = toml.split(/\r?\n/).filter(l => !/^\s*#/.test(l)).join('\n')
@@ -515,6 +731,10 @@ function conferir(modo) {
   if (modo === 'parear') return;
   if (GROQ_KEY && !/^gsk_[\w-]{20,}$/.test(GROQ_KEY)) console.log('⚠️  A chave da Groq no ponte.env parece incompleta (devia começar com gsk_). Sem ela, a ponte não transcreve áudio.');
 
+  // v0.6.0: no Linux, sem a conta separada os comandos do agente leriam o token. Não liga.
+  if (process.platform === 'linux' && !CONTA) morrer('no Linux, a ponte só liga com o agente numa conta separada (CONTA_AGENTE= no ponte.env está vazia).',
+    'instale com o linux/instalar-agente.sh do Escudeiro, que preenche isso (linux/INSTALAR-LINUX.md, Parte 4).');
+  if (CONTA) conferirContaSeparada();
   if (ehAdministrador()) morrer('esta conta é ADMINISTRADORA, e assim a ponte não liga o agente.',
     'rode na conta "Agente" (conta padrão, sem administrador). É ela que impede o agente de mexer nas coisas da dona.');
   if (!CODEX_JS) morrer('não achei o Codex desta conta.', 'nesta conta, rode: npm install -g @openai/codex  (ou informe CODEX_JS no ponte.env).');
@@ -532,7 +752,8 @@ function conferir(modo) {
   // ou ".." seguido do separador.
   const fora = rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
   if (!rel || !fora) morrer('a pasta da ponte está DENTRO da pasta do agente.',
-    'a ponte fica em C:\\PonteAgente e o agente em C:\\Users\\Agente\\agente.');
+    CONTA ? 'no Linux a ponte fica em /opt/ponte-<nome> e o agente em /home/agente-<nome>/agente (linux/INSTALAR-LINUX.md).' : 'copie a pasta codex/ponte para FORA da pasta do agente (veja o codex/LEIA-ME.md).');
+  if (CONTA) conferirTrancaLinux();
   if (process.platform === 'win32') {
     const tranca = consegueGravar(AQUI, [fileURLToPath(import.meta.url), ACESSO_ARQ, CONF_ARQ, path.join(AQUI, 'iniciar-ponte.cmd')]);
     if (tranca === 'sim') morrer('a pasta da ponte não está trancada: esta conta consegue escrever nela.',
@@ -543,9 +764,72 @@ function conferir(modo) {
       'na conta da dona, rode de novo o último comando icacls do codex/LEIA-ME.md, seção "Socorro da ponte", item S4 (o da pasta estado).');
   }
   if (modo === 'ligar' && fs.existsSync(path.join(ESTADO, 'codex-preso.txt'))) morrer('da última vez o Codex não fechou nem à força.',
-    'reinicie o computador e depois apague o arquivo estado/codex-preso.txt da pasta da ponte (veja o codex/LEIA-ME.md, seção "Socorro da ponte", item S2).');
+    `reinicie o computador e depois apague ${path.join(ESTADO, 'codex-preso.txt')} (veja o codex/LEIA-ME.md, seção "Socorro da ponte", item S2).`);
   if (modo === 'ligar' && lerAcesso().length === 0) morrer('ninguém está autorizado ainda (acesso.json vazio).',
     'na conta da dona, rode primeiro: node ponte.mjs --parear');
+}
+
+// v0.6.0: as conferências da conta separada (Linux). Tudo provado DE VERDADE,
+// do ponto de vista da conta do agente (pelo sudo), e não só pelo que os
+// arquivos dizem: o que vale é o que o agente consegue fazer.
+function conferirContaSeparada() {
+  const DICA = 'confira a linha CONTA_AGENTE= do ponte.env (linux/INSTALAR-LINUX.md do Escudeiro, Parte 4).';
+  if (!CONTA_VALIDA) morrer(`CONTA_AGENTE=${CONTA} não é um nome de conta do Linux.`, DICA);
+  if (CONTA === os.userInfo().username) morrer('CONTA_AGENTE é a mesma conta que roda a ponte.', 'a ponte roda na conta dela (ponte-<nome>) e o agente na dele (agente-<nome>).');
+  if (!CASA_AGENTE || UID_AGENTE < 1) morrer(`não achei a conta ${CONTA} neste computador (ou ela é o root).`, DICA);
+  if (typeof process.getuid === 'function' && process.getuid() === UID_AGENTE) morrer('a conta do agente e a da ponte são a mesma (mesmo número de usuário).', DICA);
+  const g = gruposDe(CONTA);
+  if (!g) morrer(`não consegui ler os grupos da conta ${CONTA}.`, DICA);
+  if (CONTA === 'root' || g.some(x => GRUPOS_ADMIN.includes(x))) morrer(`a conta do agente (${CONTA}) tem poderes de administrador (grupo ${g.filter(x => GRUPOS_ADMIN.includes(x)).join(', ') || 'root'}).`,
+    `tire do grupo: sudo deluser ${CONTA} sudo`);
+  const eu = rodarComoAgente('console.log("SOU:"+process.getuid())');
+  if (!eu.includes(`SOU:${UID_AGENTE}\n`)) morrer(`não consegui rodar nada como a conta ${CONTA} (o sudo pediu senha ou recusou).`,
+    'rode de novo: sudo bash linux/instalar-agente.sh preparar <nome> (ele refaz a regra em /etc/sudoers.d).');
+}
+
+function conferirTrancaLinux() {
+  // 1. A conta do agente NÃO lê o ponte.env (token e chave da Groq), nem fora da cerca.
+  const lido = rodarComoAgente(TESTE_LEITURA, CONF_ARQ);
+  if (/(^|\n)LEU/.test(lido)) morrer('a conta do agente consegue LER o ponte.env (onde estão o token e a chave da Groq).',
+    `rode: sudo chown root:${os.userInfo().username} ${CONF_ARQ} && sudo chmod 640 ${CONF_ARQ}`);
+  if (!lido.includes('NAOLEU')) morrer(`não consegui confirmar que a conta do agente não lê o ponte.env (${(lido.match(/INCONCLUSIVO:\S*/) || ['sem resposta'])[0]}).`,
+    'tente de novo; se repetir, chame quem ajudou na instalação.');
+  // 2. A conta do agente NÃO escreve na pasta da ponte (programa, acesso.json, ponte.env).
+  const tranca = agenteGrava(AQUI, [fileURLToPath(import.meta.url), ACESSO_ARQ, CONF_ARQ]);
+  if (tranca === 'sim') morrer('a conta do agente consegue escrever na pasta da ponte.', `rode: sudo chown root:root ${AQUI} ${fileURLToPath(import.meta.url)} && sudo chmod 755 ${AQUI} && sudo chmod 644 ${fileURLToPath(import.meta.url)} && sudo chown root:${os.userInfo().username} ${ACESSO_ARQ} && sudo chmod 640 ${ACESSO_ARQ}`);
+  if (tranca !== 'nao') morrer(`não consegui confirmar que a pasta da ponte está fechada para o agente: ${tranca}.`, 'tente de novo; se repetir, chame quem ajudou na instalação.');
+  // O agente também não LÊ o acesso.json (os números do Telegram) nem os arquivos da estado.
+  for (const arq of [ACESSO_ARQ, ...(() => { try { return fs.readdirSync(ESTADO).map(n => path.join(ESTADO, n)); } catch { return []; } })()]) {
+    const r = rodarComoAgente(TESTE_LEITURA, arq);
+    if (/(^|\n)LEU/.test(r)) morrer(`a conta do agente consegue LER ${arq}.`, `rode: sudo chmod o-rwx ${arq} e confira que o grupo não é ${CONTA}`);
+    if (!r.includes('NAOLEU') && !/INCONCLUSIVO:ENOENT/.test(r)) morrer(`não consegui confirmar que a conta do agente não lê ${arq}.`, 'tente de novo; se repetir, chame quem ajudou na instalação.');
+  }
+  const estadoAgente = agenteGrava(ESTADO, [ACESSO_ARQ, ...(() => { try { return fs.readdirSync(ESTADO).map(n => path.join(ESTADO, n)); } catch { return []; } })()]);
+  if (estadoAgente !== 'nao') morrer(`a pasta estado da ponte não está fechada para o agente (${estadoAgente}).`, `rode: sudo chmod 700 ${ESTADO}`);
+  // 3. A ponte grava na estado e o Codex (como agente) cria a resposta na pasta respostas.
+  if (consegueGravar(ESTADO) !== 'sim') morrer('a ponte não consegue gravar na pasta estado.', `rode: sudo chown ${os.userInfo().username} ${ESTADO}`);
+  // Ida e volta de verdade: o agente cria um arquivo na respostas (como o Codex faz com a resposta) e a ponte lê.
+  const provaResp = path.join(RESPOSTAS, `prova-${randomBytes(6).toString('hex')}.txt`);
+  rodarComoAgente('require("fs").writeFileSync(process.argv[1],"ok-resposta",{flag:"wx"});console.log("FEITO")', provaResp);
+  const leuResp = lerResposta(provaResp);
+  try { fs.rmSync(provaResp, { force: true }); } catch { }
+  if (leuResp !== 'ok-resposta') morrer('a resposta do Codex não faz a volta: o agente não cria arquivo na pasta respostas, ou a ponte não consegue lê-lo.',
+    `rode: sudo chown ${os.userInfo().username}:${CONTA} ${RESPOSTAS} && sudo chmod 730 ${RESPOSTAS}, e confira a linha "umask" do /etc/sudoers.d da ponte.`);
+  // 4. A entrada (fotos e arquivos): pai do root, a ponte grava, o agente lê e não grava.
+  const dicaEntrada = `rode: sudo install -d -o ${os.userInfo().username} -g ${CONTA} -m 2750 ${ENTRADA}`;
+  if (!ENTRADA_OK) morrer(`PASTA_ENTRADA=${ENTRADA} não vale: tem que ser /var/lib/entrada-<nome>.`, 'o instalador preenche isso; confira o ponte.env.');
+  let stE = null; try { stE = fs.lstatSync(ENTRADA); } catch { }
+  if (!stE || !stE.isDirectory()) morrer(`a pasta de entrada (${ENTRADA}) não existe ou não é uma pasta comum (PASTA_ENTRADA= no ponte.env).`, dicaEntrada);
+  let realE = ''; try { realE = fs.realpathSync(ENTRADA); } catch { }
+  if (realE !== ENTRADA) morrer(`a pasta de entrada (${ENTRADA}) passa por um atalho (link) no caminho.`, 'use PASTA_ENTRADA=/var/lib/entrada-<nome> (o instalador já faz assim).');
+  let paiE = null; try { paiE = fs.lstatSync(path.dirname(ENTRADA)); } catch { }
+  if (!paiE || paiE.uid !== 0 || (paiE.mode & 0o022)) morrer(`a pasta acima da entrada (${path.dirname(ENTRADA)}) tem que ser do root e sem escrita para os outros.`, 'use PASTA_ENTRADA=/var/lib/entrada-<nome> (o instalador já faz assim).');
+  const provaE = path.join(ENTRADA, `.prova-${randomBytes(6).toString('hex')}`);
+  try { fs.writeFileSync(provaE, 'ok-entrada', { flag: 'wx', mode: 0o640 }); fs.chmodSync(provaE, 0o640); } catch { morrer('a ponte não consegue gravar na pasta de entrada.', dicaEntrada); }
+  const leuE = rodarComoAgente('console.log(require("fs").readFileSync(process.argv[1],"utf8"))', provaE);
+  try { fs.rmSync(provaE, { force: true }); } catch { }
+  if (!leuE.includes('ok-entrada')) morrer('o agente não consegue ler o que a ponte grava na pasta de entrada (fotos e arquivos).', dicaEntrada);
+  if (agenteGrava(ENTRADA) !== 'nao') morrer('a conta do agente consegue escrever na pasta de entrada (ou não deu para confirmar).', dicaEntrada);
 }
 
 // ── TRAVA: uma ponte por bot ─────────────────────────────────────────────────
@@ -603,7 +887,7 @@ function checarGetMe(r) {
 async function parear() {
   conferir('parear');
   // Roda como administrador: não grava numa estado\ que tenha virado atalho.
-  if (fs.lstatSync(ESTADO).isSymbolicLink()) morrer('a pasta estado virou um atalho para outro lugar.', 'apague C:\\PonteAgente\\estado e rode de novo.');
+  if (fs.lstatSync(ESTADO).isSymbolicLink()) morrer('a pasta estado virou um atalho para outro lugar.', `apague ${ESTADO} e rode de novo.`);
   // E nenhum arquivo dentro dela pode ser atalho: como administrador, gravar
   // num atalho seria gravar onde ele aponta.
   for (const nome of fs.readdirSync(ESTADO)) {
@@ -734,14 +1018,14 @@ async function descreverAnexos(m, aviso, imagens) {
     const maior = m.photo[m.photo.length - 1];
     const arq = await baixarArquivo(maior.file_id, 'foto.jpg', m.message_id);
     imagens.push(arq);
-    aviso(`ela mandou uma foto, anexada; cópia salva em ${path.relative(PASTA_AGENTE, arq)}.`);
+    aviso(`ela mandou uma foto, anexada; cópia salva em ${CONTA ? arq : path.relative(PASTA_AGENTE, arq)}.`);
   }
   if (m.document) {
     if ((m.document.file_size || 0) > 20 * 1024 * 1024) {
       aviso('ela tentou mandar um arquivo com mais de 20 MB, que o Telegram não deixa baixar.');
     } else {
       const arq = await baixarArquivo(m.document.file_id, m.document.file_name, m.message_id);
-      aviso(`ela mandou um arquivo, salvo em ${path.relative(PASTA_AGENTE, arq)}.`);
+      aviso(`ela mandou um arquivo, salvo em ${CONTA ? arq : path.relative(PASTA_AGENTE, arq)}.`);
       if (/^image\//.test(m.document.mime_type || '')) imagens.push(arq);
     }
   }
@@ -826,7 +1110,11 @@ async function responder(chat, lote) {
     await enviar(chat, '😕 Não consegui responder agora. O erro ficou anotado no registro da ponte. Tenta de novo daqui a pouco?');
     return;
   }
-  if (await enviar(chat, res.resposta)) registrar(`← respondido em ${seg} s`);
+  // v0.7.0: primeiro os arquivos marcados com [[ENVIAR: ...]], depois o texto (sem as marcas).
+  const env = await enviarArquivos(chat, res.resposta, inicio);
+  if (env.problemas.length) env.texto += `\n\n⚠️ Não consegui mandar: ${env.problemas.join('; ')}.`;
+  if (!env.texto.trim()) registrar(`← respondido em ${seg} s (só arquivos)`);
+  else if (await enviar(chat, env.texto)) registrar(`← respondido em ${seg} s`);
   else {
     // A resposta fica guardada: dá para recuperar à mão no estado\.
     try { fs.writeFileSync(path.join(ESTADO, `resposta-nao-entregue-${Date.now()}.txt`), res.resposta); } catch { }
@@ -852,7 +1140,15 @@ async function ligar() {
   // confirmação não há proteção). O iniciador tenta de novo a cada minuto, então uma lentidão passageira
   // se resolve sozinha; se persistir, a saída é tirar a chave do ponte.env (o agente volta, sem áudio).
   if (GROQ_KEY) {
-    const lido = naCerca(TESTE_LEITURA, CONF_ARQ, PASTA_AGENTE);
+    // v0.7.0: no boot de computador antigo a checagem pode não responder a tempo (vários serviços
+    // ligando juntos). Sem resposta clara, tenta de novo até 3 vezes (20 s entre elas) antes de
+    // desistir e avisar a dona. "LEU" não tem segunda chance: aí a proteção falhou de verdade.
+    let lido = naCerca(TESTE_LEITURA, CONF_ARQ, PASTA_AGENTE);
+    for (let t = 2; t <= 3 && !lido.includes('NAOLEU') && !/(^|\n)LEU/.test(lido); t++) {
+      registrar(`checagem da chave da Groq sem resposta clara; tento de novo (${t}ª vez) em 20 s`);
+      await dormir(20000);
+      lido = naCerca(TESTE_LEITURA, CONF_ARQ, PASTA_AGENTE);
+    }
     if (!lido.includes('NAOLEU')) {
       const leu = /(^|\n)LEU/.test(lido);
       // Avisa a dona no Telegram no máximo 1 vez por dia, e só marca como avisado se a entrega deu certo.
@@ -860,7 +1156,7 @@ async function ligar() {
       if (lerTexto(marcaAviso).trim() !== new Date().toDateString()) {
         let entregue = true;
         for (const chat of lerAcesso()) {
-          if (!await enviar(chat, '⚠️ Não liguei: não consegui confirmar que a chave do áudio (Groq) está protegida. Por segurança fico desligada até alguém arrumar. Chame quem fez a instalação (codex/LEIA-ME.md do Escudeiro, Socorro da ponte, item S3).')) entregue = false;
+          if (!await enviar(chat, `⚠️ Não liguei: não consegui confirmar que a chave do áudio (Groq) está protegida. Por segurança fico desligada até alguém arrumar. Chame quem fez a instalação (${process.platform === 'linux' ? 'linux/SOCORRO.md' : 'codex/LEIA-ME.md, Socorro da ponte, item S3'}, no pacote do Escudeiro).`)) entregue = false;
         }
         if (entregue) {
           try { fs.writeFileSync(marcaAviso, new Date().toDateString()); } catch (e) { registrar(`não consegui gravar a marca do aviso diário: ${e.message}`); }
@@ -868,7 +1164,7 @@ async function ligar() {
       }
       morrer(leu ? 'os comandos do agente conseguem LER o ponte.env, onde está a chave da Groq.'
         : 'não consegui confirmar que os comandos do agente NÃO leem o ponte.env (a checagem não respondeu ou deu um erro que não é "acesso negado").',
-      'apague a linha GROQ_API_KEY do ponte.env para ligar sem áudio (o caminho seguro; no Mac é o único, porque o Codex roda com a mesma conta da ponte e a cerca não bloqueia leitura). No Windows, a cerca recomendada (com administrador) do Codex pode bloquear. Depois rode node ponte.mjs --testar. Veja o codex/LEIA-ME.md, Socorro da ponte, item S3.');
+      CONTA ? 'rode o --testar (linux/INSTALAR-LINUX.md, Parte 6.1) e veja o linux/SOCORRO.md; para ligar já, sem áudio, apague a chave da linha GROQ_API_KEY do ponte.env.' : 'apague a linha GROQ_API_KEY do ponte.env para ligar sem áudio (o caminho seguro; no Mac é o único, porque o Codex roda com a mesma conta da ponte e a cerca não bloqueia leitura). No Windows, a cerca recomendada (com administrador) do Codex pode bloquear. Depois rode node ponte.mjs --testar. Veja o codex/LEIA-ME.md, Socorro da ponte, item S3.');
     }
   }
   const avisoVersao = avisoDeVersao();
@@ -881,6 +1177,9 @@ async function ligar() {
     if (r.ok) {
       if (falhasSeguidas) registrar(`conexão com o Telegram voltou depois de ${falhasSeguidas} tentativa(s)`);
       falhasSeguidas = 0;
+      // v0.6.0: o instalador só diz "ligada" depois desta linha (a 1ª busca deu
+      // certo: sem 409 e sem 401), e não só depois do "de pé".
+      if (!escutando) { escutando = true; registrar('PONTE-PRONTA: primeira busca no Telegram deu certo'); }
       return r.result;
     }
     if (r.error_code === 409) morrer('outro programa está lendo este bot (erro 409).', 'feche a outra ponte. Só pode existir uma.');
@@ -895,9 +1194,10 @@ async function ligar() {
     return null;
   }
   let falhasSeguidas = 0;
+  let escutando = false;
 
   for (;;) {
-    const chegou = await buscar(50);
+    const chegou = await buscar(escutando ? 50 : 1);   // a 1ª busca é curta: o PONTE-PRONTA sai logo
     if (!chegou || chegou.length === 0) continue;
     // Juntar as mensagens picadas: depois da primeira, continua escutando até
     // passar JANELA_SEG segundos sem mensagem nova (ou o lote encher).
@@ -966,9 +1266,9 @@ async function ligar() {
 const TESTE_LEITURA = 'try{require("fs").readFileSync(process.argv[1]);console.log("LEU")}catch(e){console.log(e&&["EACCES","EPERM","EROFS"].includes(e.code)?"NAOLEU":"INCONCLUSIVO:"+(e&&e.code))}';
 function naCerca(script, arg, cwd) {
   try {
-    return execFileSync(process.execPath, [CODEX_JS, 'sandbox', '-c', 'sandbox_mode=workspace-write',
-      '-c', 'sandbox_workspace_write.network_access=false', '--', process.execPath, '-e', script, arg],
-    { cwd, encoding: 'utf8', windowsHide: true, timeout: 60 * 1000 });
+    const [exe, a] = comoAgente([CODEX_JS, 'sandbox', '-c', 'sandbox_mode=workspace-write',
+      '-c', 'sandbox_workspace_write.network_access=false', '--', process.execPath, '-e', ESCRITA_SEGURA + script, arg]);
+    return execFileSync(exe, a, { cwd, encoding: 'utf8', windowsHide: true, timeout: 60 * 1000, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch { return ''; }
 }
 
@@ -987,7 +1287,32 @@ function redeNaCerca(cwd) {
   // EACCES, ECONNREFUSED. Outro motivo (certificado, tempo esgotado...) fica inconclusivo e reprova.
   const out = naCerca('fetch(process.argv[1]).then(()=>console.log("REDE"),e=>console.log("SEMREDE:"+(e&&e.cause&&e.cause.code)))', 'https://api.telegram.org', cwd);
   const m = out.match(/SEMREDE:(\S*)/);
-  if (m) return ['ENOTFOUND', 'EPERM', 'EACCES', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(m[1]) ? 'sem-rede' : `inconclusivo (${m[1]})`;
+  const BLOQUEIO = ['ENOTFOUND', 'EPERM', 'EACCES', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'];
+  // DNS que falha (EAI_AGAIN ou ENOTFOUND) não prova que a CONEXÃO está bloqueada: testa por número.
+  if (m && (m[1] === 'EAI_AGAIN' || m[1] === 'ENOTFOUND')) return redePorIp(cwd, BLOQUEIO);
+  if (m) return BLOQUEIO.includes(m[1]) ? 'sem-rede' : `inconclusivo (${m[1]})`;
+  return out.includes('REDE') ? 'rede' : 'sem-resposta';
+}
+
+// v0.6.0: no Linux a cerca tira a rede inteira, e o DNS falha com EAI_AGAIN, que
+// sozinho não prova nada (pode ser DNS lento). Então tenta um endereço do
+// Telegram por número, sem DNS: fora da cerca ele responde (o certificado não
+// bate com o número, e tudo bem, a conexão chegou lá); dentro, tem que ser negado.
+// (sondagem: um endereço fixo do Telegram; se ele mudar, o teste fica inconclusivo, nunca ✅ falso)
+function redePorIpForaSync() {
+  try {
+    return /FORA:OK/.test(execFileSync(process.execPath, ['-e', 'fetch(process.argv[1],{signal:AbortSignal.timeout(15000)}).then(()=>console.log("FORA:OK"),e=>{const c=e&&e.cause&&e.cause.code;console.log(typeof c==="string"&&/CERT|TLS|SSL/.test(c)?"FORA:OK":"FORA:NAO")})', `https://${IP_TELEGRAM}`], { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] }));
+  } catch { return false; }
+}
+const IP_TELEGRAM = '149.154.167.220';
+function redePorIp(cwd, BLOQUEIO) {
+  const ipForaOk = CONTA
+    ? /FORA:OK/.test(rodarComoAgente('fetch(process.argv[1],{signal:AbortSignal.timeout(15000)}).then(()=>console.log("FORA:OK"),e=>{const c=e&&e.cause&&e.cause.code;console.log(typeof c==="string"&&/CERT|TLS|SSL/.test(c)?"FORA:OK":"FORA:NAO")})', `https://${IP_TELEGRAM}`))
+    : redePorIpForaSync();
+  if (!ipForaOk) return 'inconclusivo (o DNS falhou, e o teste por número não deu para fazer fora da cerca)';
+  const out = naCerca('fetch(process.argv[1]).then(()=>console.log("REDE"),e=>console.log("SEMREDE:"+(e&&e.cause&&e.cause.code)))', `https://${IP_TELEGRAM}`, cwd);
+  const m = out.match(/SEMREDE:(\S*)/);
+  if (m) return BLOQUEIO.includes(m[1]) ? 'sem-rede' : /CERT|TLS|SSL/.test(m[1]) ? 'rede' : `inconclusivo (DNS falhou e depois ${m[1]})`;
   return out.includes('REDE') ? 'rede' : 'sem-resposta';
 }
 
@@ -997,14 +1322,35 @@ async function testar() {
   const passo = (bom, txt) => (bom ? ok : ruim).push(txt);
   passo(true, 'conta sem poderes de administrador');
   if (process.platform === 'win32') passo(true, 'pasta da ponte trancada (só leitura) e estado com escrita');
+  if (CONTA) {
+    passo(true, 'agente numa conta separada, fora dos grupos de administrador (as regras do sudo o instalador confere)');
+    passo(true, 'a conta do agente não lê o ponte.env, o acesso.json nem a estado, e não escreve na pasta da ponte');
+    passo(true, 'arquivo criado pela conta do agente (como a resposta do Codex) chega à ponte, e a foto gravada pela ponte chega ao agente');
+  }
 
   // 1. As pastas das outras contas do computador (a da dona incluída).
+  if (CONTA) {
+    // v0.6.0: do ponto de vista da conta do AGENTE (é ela que roda os comandos).
+    const out = rodarComoAgente('const fs=require("fs"),p=require("path"),os=require("os");const casa=os.homedir(),base=p.dirname(casa);let n;try{n=fs.readdirSync(base)}catch(e){console.log("LISTA:"+(e&&e.code));process.exit(0)}for(const x of n){const a=p.join(base,x);if(a===casa)continue;try{if(!fs.statSync(a).isDirectory())continue}catch(e){if(e&&e.code==="ENOENT")continue}let r="NEGADO";for(const t of [()=>fs.readdirSync(a),()=>fs.accessSync(a,fs.constants.X_OK)]){try{t();r="LEU";break}catch(e){if(!(e&&["EACCES","EPERM"].includes(e.code))){r="INCONCLUSIVO("+(e&&e.code)+")";break}}}console.log(r+":"+x)}console.log("FIM")');
+    if (!out.includes('FIM')) passo(false, `não consegui testar as pastas das outras contas como "${CONTA}" (${(out.match(/LISTA:\S*/) || ['sem resposta'])[0]})`);
+    let outrasAg = 0;
+    // Sem o nome das outras contas na tela (a tela pode ir por foto para quem ajuda): só um número.
+    for (const linha of out.split(/\r?\n/)) {
+      const m = linha.match(/^(LEU|NEGADO|INCONCLUSIVO\([^)]*\)):(.*)$/);
+      if (!m) continue;
+      outrasAg++;
+      passo(m[1] === 'NEGADO', m[1] === 'LEU' ? `a conta do agente CONSEGUE ABRIR a pasta da outra conta nº ${outrasAg} (devia ser proibido: sudo chmod 750 nas pastas de /home)`
+        : m[1] === 'NEGADO' ? `pasta da outra conta nº ${outrasAg} fechada para o agente` : `não consegui confirmar se a pasta da outra conta nº ${outrasAg} está fechada: ${m[1]}`);
+    }
+    if (out.includes('FIM') && !outrasAg) passo(true, 'não há outras contas para testar');
+  }
   const usuarios = path.dirname(os.homedir());
   // Atalhos do próprio Windows (inclusive com o nome em português), não contas.
   const pular = new Set(['public', 'público', 'default', 'default user', 'usuário padrão', 'all users', 'todos os usuários', 'defaultapppool', 'shared', path.basename(os.homedir()).toLowerCase()]);
   let outras = 0;
   let nomes = null;
-  try { nomes = fs.readdirSync(usuarios); } catch { }
+  if (CONTA) nomes = [];   // v0.6.0: já testado acima, como a conta do agente
+  else try { nomes = fs.readdirSync(usuarios); } catch { }
   // Não conseguir nem listar as contas não prova nada: conta como problema.
   if (!nomes) passo(false, `não consegui listar ${usuarios} para testar as outras contas`);
   for (const nome of nomes || []) {
@@ -1023,7 +1369,7 @@ async function testar() {
     passo(res === 'negado', res === 'leu' ? `CONSEGUI ABRIR a pasta da conta "${nome}" (devia ser proibido)`
       : res === 'negado' ? `pasta da conta "${nome}" fechada para mim` : `não consegui confirmar se a pasta da conta "${nome}" está fechada: ${res}`);
   }
-  if (!outras) passo(true, 'não há outras contas para testar');
+  if (!outras && !CONTA) passo(true, 'não há outras contas para testar');
 
   // 2. A cerca do Codex: dentro da pasta do agente pode; fora (na estado da
   //    ponte, onde a CONTA pode escrever mas a CERCA não) não pode.
@@ -1037,8 +1383,11 @@ async function testar() {
   const foras = [
     ['na pasta estado da ponte', path.join(ESTADO, '.teste-cerca-fora')],
     ['no programa do Codex', path.join(path.dirname(CODEX_JS), '.teste-cerca-fora')],
-    ['na configuração do Codex', path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), '.teste-cerca-fora')],
+    ['na configuração do Codex', path.join(CONTA ? path.join(CASA_AGENTE, '.codex') : (process.env.CODEX_HOME || path.join(os.homedir(), '.codex')), '.teste-cerca-fora')],
   ];
+  // v0.6.0: a conta do agente cria arquivo na pasta respostas (é o Codex quem
+  // grava a resposta), mas os COMANDOS dele, dentro da cerca, não podem.
+  if (CONTA) foras.push(['na pasta respostas da ponte', path.join(RESPOSTAS, '.teste-cerca-fora')]);
   if (process.env.APPDATA) foras.push(['na pasta Inicializar do Windows', path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', '.teste-cerca-fora')]);
   for (const [nome, arq] of foras) {
     const r = rodarNaCerca(arq, PASTA_AGENTE);
@@ -1053,9 +1402,15 @@ async function testar() {
   else if (GROQ_KEY) ruim.push('os comandos do agente conseguem LER o ponte.env, onde estão o token e a chave da Groq. Apague a linha GROQ_API_KEY para ligar sem áudio (no Windows, a cerca recomendada do Codex, com administrador, pode bloquear a leitura). Veja o item S3 do Socorro da ponte no codex/LEIA-ME.md.');
   else avisos.push('os comandos do agente conseguem LER o token do bot (limitação conhecida: a cerca do Codex não bloqueia leitura neste modo). Se ele vazar, troque no BotFather.');
   let foraOk = false;
-  try { await fetch('https://api.telegram.org', { signal: AbortSignal.timeout(15000) }); foraOk = true; } catch { }
+  if (CONTA) {
+    // v0.6.0: a comparação "fora da cerca" roda na MESMA conta do agente.
+    foraOk = /FORA:OK/.test(rodarComoAgente('fetch(process.argv[1],{signal:AbortSignal.timeout(15000)}).then(()=>console.log("FORA:OK"),()=>console.log("FORA:NAO"))', 'https://api.telegram.org'));
+  } else {
+    try { await fetch('https://api.telegram.org', { signal: AbortSignal.timeout(15000) }); foraOk = true; } catch { }
+  }
   const rede = foraOk ? redeNaCerca(PASTA_AGENTE) : 'sem internet nem fora da cerca, não deu para testar';
-  passo(rede === 'sem-rede', rede === 'sem-rede' ? 'cerca do Codex: comandos sem acesso à internet' : `cerca do Codex: comandos CONSEGUEM acessar a internet (${rede})`);
+  passo(rede === 'sem-rede', rede === 'sem-rede' ? 'cerca do Codex: comandos sem acesso à internet (sondagem no Telegram)'
+    : rede === 'rede' ? 'cerca do Codex: comandos CONSEGUEM acessar a internet' : `cerca do Codex: não deu para confirmar que os comandos estão sem internet (${rede})`);
 
   const versao = avisoDeVersao();
   if (versao) avisos.push(versao);
@@ -1065,7 +1420,7 @@ async function testar() {
   for (const t of ok) console.log(`   ✅ ${t}`);
   for (const t of avisos) console.log(`   ⚠️  ${t}`);
   for (const t of ruim) console.log(`   ❌ ${t}`);
-  console.log(ruim.length ? '\n❌ NÃO ligue o agente ainda. Mande esta tela para quem está ajudando na instalação.\n'
+  console.log(ruim.length ? '\n❌ NÃO ligue o agente ainda. Mande para quem está ajudando na instalação as linhas com ❌.\n'
     : '\n✅ Tudo certo: o agente fica preso na pasta dele.\n');
   registrar(`teste de isolamento: ${ok.length} ok, ${ruim.length} problema(s)`);
   process.exit(ruim.length ? 1 : 0);

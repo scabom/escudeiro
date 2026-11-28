@@ -1,0 +1,99 @@
+# Socorro — quando {{NOME}} não responde (computador com Linux)
+
+Guia de {{DONO}}. Comece pelo item 1 e vá descendo. Os comandos são digitados
+no Terminal da conta de administrador do computador; `<nome>` é o nome curto
+usado na instalação (o mesmo de `/opt/ponte-<nome>`).
+
+## 1. O computador está ligado?
+
+{{NOME}} só funciona com o computador ligado e com internet. Faltou luz ou
+caiu o Wi-Fi? A mensagem fica esperando e é respondida quando ele voltar (se
+for em até 24 horas; depois disso o Telegram descarta: mande de novo).
+
+## 2. A ponte está rodando?
+
+    systemctl status ponte-<nome>
+
+Tem que dizer "active (running)". O que aconteceu por último:
+
+    sudo -u ponte-<nome> tail -20 /opt/ponte-<nome>/estado/ponte.log
+
+- `ponte v... de pé` → ligou; `PONTE-PRONTA` logo depois → está escutando o Telegram.
+- `PAROU: ...` → ela mesma explica o motivo e o que fazer.
+- `codex falhou` → o problema é no Codex: veja o item 4.
+
+Para religar: `sudo systemctl restart ponte-<nome>`.
+
+## 3. "outro programa está lendo este bot (erro 409)"
+
+Tem duas pontes lendo o mesmo bot (por exemplo, uma rodada à mão num
+Terminal). Feche os Terminais abertos ou reinicie o computador (`sudo reboot`).
+
+## 4. "codex falhou"
+
+    sudo -iu agente-<nome> codex login status
+
+- Não aparece "Logged in"? Rode `sudo -iu agente-<nome> codex login --device-auth`
+  e entre de novo com a conta do ChatGPT (pelo celular ou outro computador).
+- Aparece "Logged in"? Pode ser o limite de uso do plano. Espere algumas horas.
+
+## 5. Ele esqueceu quem é ou ficou estranho
+
+Mande `/nova` no Telegram. Ele começa uma conversa nova, relê a memória e volta
+ao normal. A memória em arquivos (`working-memory.md` e `memoria/`) continua lá.
+
+## 6. Apareceu o aviso da pasta ".codex"
+
+Alguém (talvez o próprio agente, enganado por um documento) criou uma pasta
+`.codex` dentro da pasta do agente. Ela poderia afrouxar as travas:
+
+    sudo -u agente-<nome> rm -rf /home/agente-<nome>/agente/.codex && sudo systemctl restart ponte-<nome>
+
+## 6b. A ponte diz "outra ponte acabou de abrir junto"
+
+Espere 2 minutos e religue (item 2). Se continuar:
+`sudo -u ponte-<nome> rm /opt/ponte-<nome>/estado/ponte.lock` e religue.
+
+## 6c. A ponte diz "da última vez o Codex não fechou"
+
+Raro: um trabalho do Codex travou e nem à força fechou. Reinicie o computador
+e rode `sudo -u ponte-<nome> rm /opt/ponte-<nome>/estado/codex-preso.txt`. A ponte volta
+sozinha em até 1 minuto.
+
+## 7. Token do bot vazou
+
+1. No Telegram, **@BotFather** → `/mybots` → o bot → "API Token" → "Revoke".
+2. `sudo nano /opt/ponte-<nome>/ponte.env` → cole o token novo depois de
+   `TELEGRAM_BOT_TOKEN=` → Ctrl+O, Enter, Ctrl+X.
+3. Religue a ponte (item 2).
+
+## 8. Celular perdido ou roubado
+
+Trocar o token NÃO basta: quem está com o celular continua sendo "{{DONO}}"
+para o bot.
+1. Pare a ponte: `sudo systemctl stop ponte-<nome>`.
+2. Em outro aparelho, encerre as sessões do Telegram: Configurações →
+   Dispositivos → "Encerrar todas as outras sessões". Bloqueie o chip.
+3. Com o Telegram recuperado, pareie de novo:
+   `sudo chown ponte-<nome> /opt/ponte-<nome>/acesso.json`, depois
+   `sudo -u ponte-<nome> node /opt/ponte-<nome>/ponte.mjs --parear`. O
+   pareamento novo substitui o antigo.
+4. Religue com `sudo bash linux/instalar-agente.sh ligar <nome>` (de dentro da
+   pasta do pacote).
+
+## 9. A ponte não liga por causa da chave da Groq
+
+A ponte só liga com a chave do áudio se confirmar que o agente NÃO consegue ler
+o `ponte.env`. Rode o teste e mande para quem ajudou na instalação só as linhas com ❌:
+
+    sudo -u ponte-<nome> node /opt/ponte-<nome>/ponte.mjs --testar
+
+Pra voltar a funcionar já, sem áudio: apague a chave da linha `GROQ_API_KEY=`
+(`sudo nano /opt/ponte-<nome>/ponte.env`) e religue a ponte.
+
+## 10. O registro diz "RECUSADO colar o working-memory.md"
+
+O caderninho do agente virou um atalho ou algo que não é um arquivo comum. A
+ponte não lê, para não colar na conversa um arquivo de fora da pasta. O agente
+continua funcionando; peça para quem ajudou na instalação conferir a pasta
+`/home/agente-<nome>/agente`.

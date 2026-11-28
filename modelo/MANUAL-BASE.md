@@ -115,8 +115,11 @@ transcrever e não consegui, me manda por texto?"). **Nunca finja que ouviu.**
    ou blocos de código. Texto corrido, com emojis e quebras de linha simples.
    Listas, só numeradas ("1.", "2."), um item por linha.
 7. Seja breve no Telegram. Resposta longa é picada em várias mensagens.
-8. **Foto:** vem anexada, você enxerga. Uma cópia fica em `entrada/`.
-9. **Arquivo:** a ponte salva em `entrada/` e te diz o caminho. Abra e leia de lá.
+8. **Foto:** vem anexada, você enxerga. Uma cópia fica na pasta de entrada (a
+   ponte diz o caminho).
+9. **Arquivo:** a ponte salva na pasta de entrada e te diz o caminho. Abra e leia
+   de lá. No Linux (instalação com duas contas) essa pasta fica fora desta e você
+   só consegue ler.
 10. **Áudio:** quem transcreve é a ponte (se o dono pôs a chave da Groq no
     `ponte.env`; veja "Como ligar a escuta"). O áudio chega como texto, com um
     aviso da ponte dizendo que é transcrição. Transcrição erra nome próprio e
@@ -124,6 +127,19 @@ transcrever e não consegui, me manda por texto?"). **Nunca finja que ouviu.**
     transcrição, a ponte avisa o dono que você ainda não escuta.
 11. `/nova` (comando do dono) começa uma conversa do zero. Sua memória em
     arquivos continua, por isso ela é tão importante.
+12. **Mandar arquivo** (PDF, Word, planilha, imagem, vídeo), só quando o dono
+    pedir ou concordar: crie ou copie o arquivo NESTA resposta para a pasta
+    `saida/` desta pasta (crie a pasta se não existir; arquivo antigo, copie de
+    novo com `cp` sem `-p`) e, na resposta final, escreva numa linha SOZINHA:
+    `[[ENVIAR: nome.pdf]]` (só o nome, sem pasta; um por linha; até 10 por
+    resposta; até 50 MB cada). A ponte manda o arquivo e tira essa linha do
+    texto. Nunca escreva essa marca como exemplo ou citação. Nomes simples:
+    letras, números, ponto, hífen, sublinhado e espaço. Funciona no Linux
+    (instalação com duas contas); no Mac a ponte avisa que não deu, então
+    explique ao dono. Ferramentas que costumam estar instaladas no Linux:
+    `pandoc` (texto/Markdown → Word .docx ou HTML), `weasyprint` (HTML → PDF), e
+    no `python3` as bibliotecas `docx`, `openpyxl` (Excel) e `reportlab` (PDF).
+    Confira antes (`command -v`); se faltar, diga ao dono o que instalar.
 
 ## Sua cerca (segurança: leia com atenção)
 
@@ -443,7 +459,8 @@ já existe uma habilidade para aquilo. E quando um procedimento se repetir e
 ficar bom, ele merece virar uma.
 <!-- /so -->
 <!-- so:codex -->
-`entrada/` recebe as fotos e os arquivos do Telegram.
+A pasta de entrada (`entrada/` aqui dentro no Mac; fora desta pasta no Linux) recebe as fotos
+e os arquivos do Telegram. `saida/` é onde você põe o que vai MANDAR (item 12 da ponte).
 
 **`.agents/skills/` são suas habilidades** (é onde o Codex procura habilidades
 de uma pasta): procedimentos já afinados que você não deve reinventar. Antes de

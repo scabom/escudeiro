@@ -21,6 +21,12 @@ proteger essa chave: veja o item S3 do Socorro; no Mac, hoje, fica sem áudio), 
 `/nova`. Na primeira mensagem de uma conversa nova, ela cola o
 `working-memory.md` junto, para o agente começar sabendo do "agora".
 
+### No Linux é diferente (e mais trancado)
+No Linux, use o instalador `linux/instalar-agente.sh` (guia `linux/INSTALAR-LINUX.md`): a ponte roda
+numa conta e o Codex em outra, então o token e a chave da Groq ficam fora do alcance do agente, o
+áudio funciona e o agente pode mandar arquivos pelo Telegram (`saida/` + `[[ENVIAR: nome]]`). No Mac,
+ponte e agente usam a mesma conta: sem áudio no Codex e sem envio de arquivos.
+
 ### As travas da ponte (não tire nenhuma)
 - Só conversa com quem foi pareado (`acesso.json`, criado pelo `--parear`).
 - O Codex roda SEMPRE com a cerca (`sandbox_mode=workspace-write`): escreve só
