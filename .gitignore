@@ -18,3 +18,4 @@ codex/ponte/*.log
 # Logs gerados ao testar ferramentas dentro de modelo/
 modelo/logs/
 modelo/entrada/
+modelo/saida/

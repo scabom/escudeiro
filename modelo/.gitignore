@@ -13,8 +13,9 @@ escudeiro.conf
 nomes-proibidos.txt
 .claude/settings.local.json
 
-# Entrada (fotos e arquivos que chegam pelo Telegram) e brutos com dado pessoal
+# Entrada e saída (arquivos que chegam e que vão pelo Telegram) e brutos com dado pessoal
 entrada/
+saida/
 inbox/
 NAO-LER-*
 

@@ -6,8 +6,8 @@
 //  Uso:   node ponte.mjs             liga a ponte (fica rodando)
 //         node ponte.mjs --parear    autoriza a dona (na conta DELA): ela manda
 //                                    pro bot o código de 6 dígitos da tela
-//                                    (trocar de dona: --parear --memoria-arquivada,
-//                                    depois de tirar a memória da anterior da pasta)
+//                                    (a MESMA pessoa com outra conta do Telegram:
+//                                    --parear --mesma-pessoa; outra pessoa = outro agente)
 //         node ponte.mjs --testar    tenta de verdade o que o agente não pode
 //                                    fazer (abrir pastas de outras contas,
 //                                    escrever fora da cerca) e mostra ✅ / ❌
@@ -438,6 +438,20 @@ function rodarCodex(sessao, pergunta, imagens) {
       if (terminou) return;
       terminou = true;
       clearTimeout(relogio);
+      // Tempo esgotado e o processo principal fechou sozinho? Pode ter sobrado
+      // um neto solto. No Linux com conta separada, derruba tudo da conta do
+      // agente e confere ANTES de liberar o próximo turno.
+      if (esgotou && CONTA && process.platform !== 'win32') {
+        try { execFileSync('sudo', ['-n', '-u', CONTA, '--', 'pkill', '-KILL', '-u', CONTA], { stdio: 'ignore', timeout: 15000 }); } catch { }
+        try { execFileSync('sleep', ['2'], { stdio: 'ignore' }); } catch { }
+        let sobrou;
+        try { execFileSync('pgrep', ['-u', CONTA], { stdio: 'ignore', timeout: 15000 }); sobrou = true; }
+        catch (e) { sobrou = !(e && e.status === 1); }
+        if (sobrou) {
+          try { fs.writeFileSync(path.join(ESTADO, 'codex-preso.txt'), new Date().toISOString()); } catch { }
+          morrer('sobrou processo do agente depois do tempo esgotado; parei para não ter dois trabalhando ao mesmo tempo.', 'reinicie o computador (sudo reboot).');
+        }
+      }
       // A saída do Codex repete a pergunta (e a transcrição de um áudio): só
       // guardamos o final dela quando deu erro, para diagnóstico.
       try {
@@ -494,7 +508,7 @@ const ENVIO_FOLGA_MS = 10 * 1000;
 const ENVIO_PRAZO_MS = 10 * 60 * 1000;
 const MARCA_ENVIO = /^[ \t]*\[\[ENVIAR:[ \t]*([^\]\r\n]{1,150})\]\][ \t]*$/gm;
 const NOME_ENVIO_OK = /^[A-Za-z0-9À-ÿ][A-Za-z0-9À-ÿ._ ()-]{0,119}$/;
-function lerArquivoSaida(nome, desde) {
+function lerArquivoSaida(nome, desde, ate = 0) {
   if (!ENVIO_LIGADO) return { erro: 'envio de arquivos só funciona no Linux com a conta separada' };
   if (!NOME_ENVIO_OK.test(nome) || nome.includes('..')) return { erro: 'nome inválido (só o nome do arquivo, sem pasta)' };
   let fd;
@@ -514,6 +528,7 @@ function lerArquivoSaida(nome, desde) {
     if (CONTA && aberto.uid !== UID_AGENTE) return { erro: 'o arquivo não é da conta do agente' };
     if (aberto.size > ENVIO_MAX) return { erro: 'passa de 50 MB, o limite do Telegram' };
     if (desde && aberto.mtimeMs < desde - ENVIO_FOLGA_MS) return { erro: 'não foi criado nesta resposta (copie de novo para saida/ antes de mandar)' };
+    if (ate && aberto.mtimeMs > ate) return { erro: 'o arquivo mudou depois que eu te perguntei (peça de novo)' };
     const buf = Buffer.alloc(aberto.size);
     let lidos = 0;
     while (lidos < buf.length) { const n = fs.readSync(fd, buf, lidos, buf.length - lidos, lidos); if (!n) break; lidos += n; }
@@ -535,16 +550,44 @@ async function telegramArquivo(metodo, campo, chat, buf, nome, ms) {
     return { ok: false, description: `${metodo}: ${e.name === 'AbortError' ? 'demorou demais' : e.message}` };
   } finally { clearTimeout(t); }
 }
-// Tira as marcas [[ENVIAR: ...]] do texto e manda os arquivos (no máximo 10 por resposta).
-async function enviarArquivos(chat, texto, desde) {
+// O ENVIO PRECISA DO SIM DA DONA. A marca [[ENVIAR: nome]] vem do texto do
+// modelo, e um modelo pode errar (ou ser induzido por algo que leu). Então a
+// marca só PROPÕE: a ponte confere os arquivos, pergunta no chat e guarda a
+// proposta por 10 minutos. Só um /enviar digitado no chat autorizado manda.
+// O arquivo tem de continuar igual desde a pergunta (mtime até a proposta).
+const PROPOSTA_PRAZO_MS = 10 * 60 * 1000;
+const propostas = new Map();   // chat → { nomes, desde, ate, vence }
+function proporArquivos(chat, texto, desde) {
   const nomes = [...new Set([...String(texto).matchAll(MARCA_ENVIO)].map(m => m[1].trim()))];
   if (!nomes.length) return { texto, problemas: [] };
   const limpo = String(texto).replace(MARCA_ENVIO, '').replace(/\n{3,}/g, '\n\n').trim();
+  const ok = [], problemas = [];
+  const ate = Date.now();
+  for (const nome of nomes.slice(0, 10)) {
+    const a = lerArquivoSaida(nome, desde, ate);
+    if (a.erro) { problemas.push(`${nome}: ${a.erro}`); registrar(`RECUSADO propor arquivo: ${a.erro}`); continue; }
+    ok.push(`${nome} (${Math.max(1, Math.round(a.buf.length / 1024))} KB)`);
+  }
+  if (nomes.length > 10) problemas.push('mais de 10 arquivos numa resposta: só os 10 primeiros entram');
+  if (!ok.length) { propostas.delete(chat); return { texto: limpo, problemas }; }
+  propostas.set(chat, { nomes: nomes.slice(0, 10), desde, ate, vence: Date.now() + PROPOSTA_PRAZO_MS });
+  registrar(`proposta de envio: ${ok.length} arquivo(s), esperando /enviar`);
+  return { texto: `${limpo}\n\n📎 Quero te mandar: ${ok.join(', ')}. Responda /enviar para mandar (vale 10 minutos) ou /cancelar.`.trim(), problemas };
+}
+async function confirmarEnvio(chat) {
+  const p = propostas.get(chat);
+  propostas.delete(chat);
+  if (!p || Date.now() > p.vence) { await enviar(chat, 'Não tenho nenhum arquivo esperando para mandar (ou passou dos 10 minutos). Peça de novo 🙂'); return; }
+  const r = await enviarArquivos(chat, p.nomes, p.desde, p.ate);
+  if (r.problemas.length) await enviar(chat, `⚠️ Não consegui mandar: ${r.problemas.join('; ')}.`);
+}
+// Manda os arquivos JÁ CONFIRMADOS (no máximo 10).
+async function enviarArquivos(chat, nomes, desde, ate) {
   const problemas = [];
   const fim = Date.now() + ENVIO_PRAZO_MS;
   for (const nome of nomes.slice(0, 10)) {
     if (Date.now() >= fim) { problemas.push(`${nome}: passou do tempo de envio (10 min)`); continue; }
-    const a = lerArquivoSaida(nome, desde);
+    const a = lerArquivoSaida(nome, desde, ate);
     if (a.erro) { problemas.push(`${nome}: ${a.erro}`); registrar(`RECUSADO enviar arquivo: ${a.erro}`); continue; }
     const ext = path.extname(nome).toLowerCase();
     // Método próprio (foto, vídeo, áudio) primeiro; se o Telegram recusar o formato, vai como documento.
@@ -569,8 +612,7 @@ async function enviarArquivos(chat, texto, desde) {
     if (r && r.ok) registrar(`← arquivo enviado (${Math.round(a.buf.length / 1024)} KB, ${metodo})`);
     else { problemas.push(`${nome}: o Telegram não aceitou`); registrar(`${metodo} falhou: ${(r && (r.description || r.error_code)) || 'sem resposta'}`); }
   }
-  if (nomes.length > 10) problemas.push('mais de 10 arquivos numa resposta: mandei só os 10 primeiros');
-  return { texto: limpo, problemas };
+  return { problemas };
 }
 
 // v0.5.0: o caderninho colado na conversa nova (ver comMemoria, abaixo).
@@ -700,6 +742,33 @@ function lerAcesso() {
   } catch { return []; }
 }
 
+// No pareamento, acesso.json ilegível ou estragado NÃO vale como "ninguém
+// pareado ainda": a ponte para e pede conserto, em vez de deixar entrar.
+function acessoParaParear() {
+  if (!fs.existsSync(ACESSO_ARQ)) return [];
+  let d;
+  try { d = JSON.parse(fs.readFileSync(ACESSO_ARQ, 'utf8')); } catch (e) {
+    morrer(`não consegui ler o acesso.json (${e && e.code ? e.code : 'conteúdo estragado'}).`, 'confira a dona e as permissões do arquivo (guia, Parte 6) antes de parear.');
+  }
+  if (!d || !Array.isArray(d.permitidos)) morrer('o acesso.json está fora do formato.', 'ele tem que ser {"permitidos":[...]}.');
+  return d.permitidos.map(String);
+}
+
+// Todas as contas do Telegram que já foram donas deste agente. Fica em estado/
+// (só a ponte escreve) e nunca encolhe. Se ainda não existe, nasce do acesso atual.
+const DONAS_ARQ = path.join(ESTADO, 'donas.json');
+function lerDonas(acessoAtual) {
+  if (!fs.existsSync(DONAS_ARQ)) return [...new Set(acessoAtual)];
+  try {
+    const d = JSON.parse(fs.readFileSync(DONAS_ARQ, 'utf8'));
+    if (Array.isArray(d.donas)) return [...new Set([...d.donas.map(String), ...acessoAtual])];
+  } catch { }
+  morrer('não consegui ler estado/donas.json.', 'não apague esse arquivo: é ele que impede o agente de passar para outra pessoa. Confira as permissões.');
+}
+function gravarDonas(lista) {
+  fs.writeFileSync(DONAS_ARQ, JSON.stringify({ donas: lista }, null, 2), { mode: 0o600 });
+}
+
 // A pasta da ponte tem que estar TRANCADA para a conta do agente: ele lê, mas
 // não escreve (só em estado\). Quem tranca é a dona, com o icacls do passo a
 // passo. A ponte testa de verdade, tentando gravar um arquivo.
@@ -787,6 +856,11 @@ function conferirContaSeparada() {
   if (!g) morrer(`não consegui ler os grupos da conta ${CONTA}.`, DICA);
   if (CONTA === 'root' || g.some(x => GRUPOS_ADMIN.includes(x))) morrer(`a conta do agente (${CONTA}) tem poderes de administrador (grupo ${g.filter(x => GRUPOS_ADMIN.includes(x)).join(', ') || 'root'}).`,
     `tire do grupo: sudo deluser ${CONTA} sudo`);
+  // Conta dedicada: o agente só pode estar no PRÓPRIO grupo. Qualquer outro
+  // (docker, lxd, adm, disk...) pode dar poder por outro caminho.
+  const extras = g.filter(x => x !== CONTA);
+  if (extras.length) morrer(`a conta do agente (${CONTA}) está em outros grupos: ${extras.join(', ')}.`,
+    `ela tem de ser dedicada. Tire com: sudo gpasswd -d ${CONTA} <grupo>`);
   const eu = rodarComoAgente('console.log("SOU:"+process.getuid())');
   if (!eu.includes(`SOU:${UID_AGENTE}\n`)) morrer(`não consegui rodar nada como a conta ${CONTA} (o sudo pediu senha ou recusou).`,
     'rode de novo: sudo bash linux/instalar-agente.sh preparar <nome> (ele refaz a regra em /etc/sudoers.d).');
@@ -909,32 +983,41 @@ async function parear() {
   let offset = 0, erradas = 0;
   for (;;) {
     if (Date.now() > vence) morrer('o código venceu (10 minutos).', 'rode de novo para gerar outro.');
-    const r = await telegram('getUpdates', { offset, timeout: 50, allowed_updates: ['message'] }, 70);
+    const r = await telegram('getUpdates', { offset, timeout: Math.max(1, Math.min(50, Math.floor((vence - Date.now()) / 1000))), allowed_updates: ['message'] }, 70);
     if (!r.ok) { if (r.error_code === 409) morrer('outro programa está lendo este bot (erro 409).', 'feche a outra ponte.'); await dormir(3000); continue; }
     for (const u of r.result) {
       offset = u.update_id + 1;
       const m = u.message; if (!m || !m.from || m.chat.type !== 'private') continue;
       const quem = [m.from.first_name, m.from.last_name].filter(Boolean).join(' ') + (m.from.username ? ` (@${m.from.username})` : '');
+      // A mensagem conta pela hora em que foi ESCRITA: código que chegou depois
+      // dos 10 minutos não vale, mesmo que a busca o traga.
+      if (m.date * 1000 > vence) morrer('o código venceu (10 minutos).', 'rode de novo para gerar outro.');
       if ((m.text || '').replace(/\D/g, '') !== codigo) {
         console.log(`   Mensagem de ${quem} sem o código certo: ignorada.`);
         if (++erradas >= 20) morrer('20 mensagens sem o código certo: parei o pareamento por segurança.', 'alguém está tentando adivinhar? Rode de novo para gerar outro código.');
         continue;
       }
-      // Uma dona só: parear de novo SUBSTITUI quem estava autorizado, em vez de
-      // somar. E a conversa antiga não passa para a pessoa nova.
-      const antes = lerAcesso();
-      // TROCA DE DONA: a memória (working-memory.md, memoria/, diario/) é da
-      // pessoa anterior. Se a ponte só trocasse o acesso, a primeira conversa da
-      // pessoa nova já chegaria com o caderninho da antiga colado. Então a troca
-      // só acontece depois que quem administra a máquina arquivou essa memória
-      // FORA da pasta do agente e confirmou com --memoria-arquivada.
-      if (antes.length && !antes.includes(String(m.chat.id)) && !process.argv.includes('--memoria-arquivada')) {
-        await enviar(m.chat.id, 'Código certo, mas este bot já tem outra dona. A troca precisa ser concluída por quem administra a máquina.');
-        morrer('troca de dona: este agente tem memória da pessoa anterior e ela iria junto para a pessoa nova.',
-          'mova working-memory.md, memoria/ e diario/ da pasta do agente para um arquivo FORA dela (ou apague, se a pessoa anterior concordar) e rode de novo: node ponte.mjs --parear --memoria-arquivada');
+      // UM AGENTE = UMA PESSOA. A memória, o login do Codex, o histórico e os
+      // anexos são de quem o agente já atendeu; nada disso passa para outra
+      // pessoa. Por isso a ponte lembra de TODOS os chats que já foram donos
+      // (donas.json, à parte do acesso.json: esvaziar o acesso não apaga essa
+      // lembrança). Chat novo só entra se for a MESMA pessoa com outra conta do
+      // Telegram, confirmado por quem administra com --mesma-pessoa. Outra
+      // pessoa = outro agente (instalação própria).
+      const antes = acessoParaParear();
+      const donas = lerDonas(antes);
+      const novo = String(m.chat.id);
+      if (donas.length && !donas.includes(novo) && !process.argv.includes('--mesma-pessoa')) {
+        await enviar(m.chat.id, 'Código certo, mas este bot já é de outra pessoa. Quem administra a máquina precisa resolver.');
+        morrer('este agente já tem dona e este é outro Telegram. A memória, o login e o histórico dela iriam junto.',
+          'outra pessoa = crie OUTRO agente para ela. Se é a MESMA pessoa com uma conta nova do Telegram, rode: node ponte.mjs --parear --mesma-pessoa');
       }
-      fs.writeFileSync(ACESSO_ARQ, JSON.stringify({ permitidos: [String(m.chat.id)] }, null, 2));
+      // Primeiro a conversa antiga sai; só depois o acesso novo é gravado. Se
+      // algo parar no meio, o pior caso é ninguém pareado (e não o chat novo
+      // pendurado na sessão antiga).
       fs.rmSync(SESSAO_ARQ, { force: true });
+      if (!donas.includes(novo)) gravarDonas([...donas, novo]);
+      fs.writeFileSync(ACESSO_ARQ, JSON.stringify({ permitidos: [novo] }, null, 2));
       if (antes.length && !antes.includes(String(m.chat.id))) console.log(`   (quem estava autorizado antes — ${antes.join(', ')} — saiu da lista)`);
       await telegram('getUpdates', { offset, timeout: 0 });   // marca como lida
       fs.writeFileSync(path.join(ESTADO, 'offset.txt'), String(offset));
@@ -1089,6 +1172,8 @@ async function avisarRecebido(chat, lote) {
 function tipoDaMensagem(m) {
   if (m.text && /^\/(nova|novo)(@\w+)?\b/i.test(m.text.trim())) return 'nova';
   if (m.text && /^\/start\b/i.test(m.text.trim())) return 'start';
+  if (m.text && /^\/enviar(@\w+)?\s*$/i.test(m.text.trim())) return 'enviar';
+  if (m.text && /^\/cancelar(@\w+)?\s*$/i.test(m.text.trim())) return 'cancelar';
   // Com a chave da Groq, voz e áudio entram na conversa (viram texto).
   if ((m.voice || m.audio) && GROQ_KEY) return 'conversa';
   if (m.voice || m.audio || m.video_note) return 'audio';
@@ -1121,14 +1206,17 @@ async function responder(chat, lote) {
     return;
   }
   if (res.codigo !== 0 || !res.resposta) {
-    registrar(`codex falhou (código ${res.codigo}, ${seg} s): ${res.saida.slice(-300).replace(/\s+/g, ' ')}`);
+    // No registro do sistema (journal) só o código e o tempo; o trecho da saída,
+    // que pode repetir a pergunta ou a transcrição, fica só no ponte.log (privado).
+    console.log(`[${agora()}] codex falhou (código ${res.codigo}, ${seg} s): detalhe no ponte.log`);
+    registrarSo(`codex falhou (código ${res.codigo}, ${seg} s): ${res.saida.slice(-300).replace(/\s+/g, ' ')}`);
     await enviar(chat, '😕 Não consegui responder agora. O erro ficou anotado no registro da ponte. Tenta de novo daqui a pouco?');
     return;
   }
-  // v0.7.0: primeiro os arquivos marcados com [[ENVIAR: ...]], depois o texto (sem as marcas).
-  const env = await enviarArquivos(chat, res.resposta, inicio);
+  // v0.7.0: as marcas [[ENVIAR: ...]] saem do texto e viram uma PERGUNTA à dona (/enviar).
+  const env = proporArquivos(chat, res.resposta, inicio);
   if (env.problemas.length) env.texto += `\n\n⚠️ Não consegui mandar: ${env.problemas.join('; ')}.`;
-  if (!env.texto.trim()) registrar(`← respondido em ${seg} s (só arquivos)`);
+  if (!env.texto.trim()) registrar(`← respondido em ${seg} s (sem texto)`);
   else if (await enviar(chat, env.texto)) registrar(`← respondido em ${seg} s`);
   else {
     // A resposta fica guardada: dá para recuperar à mão no estado\.
@@ -1242,7 +1330,7 @@ async function ligar() {
       const m = u.message;
       if (!m) continue;
       const chat = String(m.chat.id);
-      if (!permitidos.has(chat) || m.chat.type !== 'private') { registrar(`RECUSADO: chat ${chat} não está autorizado`); continue; }
+      if (!permitidos.has(chat) || m.chat.type !== 'private') { console.log(`[${agora()}] RECUSADO: mensagem de um chat não autorizado (o número fica no ponte.log)`); registrarSo(`RECUSADO: chat ${chat} não está autorizado`); continue; }
       const tipo = tipoDaMensagem(m);
       if (tipo === 'conversa') {
         if (!pendentes.has(chat)) pendentes.set(chat, []);
@@ -1259,6 +1347,12 @@ async function ligar() {
         fs.rmSync(SESSAO_ARQ, { force: true });
         await enviar(chat, 'Combinado, começamos uma conversa nova 🌱 (minha memória em arquivos continua aqui).');
         registrar('conversa reiniciada a pedido da dona');
+      } else if (tipo === 'enviar') {
+        await despachar(chat);
+        await confirmarEnvio(chat);
+      } else if (tipo === 'cancelar') {
+        propostas.delete(chat);
+        await enviar(chat, 'Combinado, não mando 👍');
       } else if (tipo === 'start') {
         await enviar(chat, `Oi! Eu sou ${NOME} 😊 Pode falar comigo por aqui.`);
       } else if (tipo === 'audio') {

@@ -19,7 +19,7 @@ Tem que dizer "active (running)". O que aconteceu por último:
     sudo -u ponte-<nome> tail -20 /opt/ponte-<nome>/estado/ponte.log
 
 - `ponte v... de pé` → ligou; `PONTE-PRONTA` logo depois → está escutando o Telegram.
-- `PAROU: ...` → ela mesma explica o motivo e o que fazer.
+- `PONTE-PAROU: ...` → ela mesma explica o motivo e o que fazer.
 - `codex falhou` → o problema é no Codex: veja o item 4.
 
 Para religar: `sudo systemctl restart ponte-<nome>`.
@@ -76,8 +76,12 @@ para o bot.
    Dispositivos → "Encerrar todas as outras sessões". Bloqueie o chip.
 3. Com o Telegram recuperado, pareie de novo:
    `sudo chown ponte-<nome> /opt/ponte-<nome>/acesso.json`, depois
-   `sudo -u ponte-<nome> node /opt/ponte-<nome>/ponte.mjs --parear`. O
-   pareamento novo substitui o antigo.
+   `sudo -u ponte-<nome> node /opt/ponte-<nome>/ponte.mjs --parear`. Com a
+   MESMA conta do Telegram, o pareamento novo substitui o antigo. Se {{DONO}}
+   criou uma conta NOVA do Telegram, a ponte recusa até você confirmar que é a
+   mesma pessoa: acrescente `--mesma-pessoa` no fim do comando. Se o agente for
+   passar para OUTRA pessoa, não pareie: crie outro agente para ela (a memória,
+   o login e o histórico deste são de {{DONO}}).
 4. Religue com `sudo bash linux/instalar-agente.sh ligar <nome>` (de dentro da
    pasta do pacote).
 

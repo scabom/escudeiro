@@ -244,17 +244,16 @@ Ele tranca o pareamento, confere tudo, liga o serviço `ponte-<nome>` e espera a
 
 - **Está ligada?** `systemctl status ponte-<nome>` (tem que dizer "active (running)").
 - **O que aconteceu por último?** `sudo -u ponte-<nome> tail -20 /opt/ponte-<nome>/estado/ponte.log`
-  (`PAROU: ...` explica o motivo e o que fazer).
+  (`PONTE-PAROU: ...` explica o motivo e o que fazer).
 - **Religar:** `sudo systemctl restart ponte-<nome>`.
 - **"codex falhou":** `sudo -iu agente-<nome> codex login status`. Sem "Logged in", refaça a 4.4.
   Com "Logged in", pode ser o limite de uso do plano: espere algumas horas.
 - **Erro 409 (bot mudo):** tem outra ponte lendo o mesmo bot (por exemplo, rodada à mão num
   terminal). Feche o terminal ou reinicie o computador.
 - **Token vazou ou o celular foi perdido:** no @BotFather, `/revoke` gera um token novo; cole no
-  `ponte.env` (4.3) e religue. Celular novo: `sudo systemctl stop ponte-<nome>`,
-  apague o número dentro de `/opt/ponte-<nome>/acesso.json` com `sudo nano`, deixando
-  `{"permitidos":[]}`, rode `sudo chown ponte-<nome> /opt/ponte-<nome>/acesso.json` e faça de novo
-  a 6.2 e a Parte 7.
+  `ponte.env` (4.3) e religue. Celular novo ou conta nova do Telegram: siga o item 8 do
+  `SOCORRO.md` (não apague o `acesso.json` à mão; a ponte lembra de quem já foi dona e só aceita
+  conta nova da MESMA pessoa, com `--mesma-pessoa`). Outra pessoa = outro agente.
 
 ## O que ainda não tem (no Linux)
 

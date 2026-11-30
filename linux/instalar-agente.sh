@@ -62,6 +62,15 @@ tem_poder() {
   [ "$(regras_sudo "$1")" = NENHUMA ] || return 0
   return 1
 }
+# Conta dedicada: só os grupos permitidos (o próprio e, para a ponte, o do agente).
+# Qualquer outro (docker, lxd, adm, disk...) pode dar poder por outro caminho.
+grupos_extras() {
+  local conta="$1" g p ok; shift
+  for g in $(id -Gn "$conta" 2>/dev/null); do
+    ok=0; for p in "$conta" "$@"; do [ "$g" = "$p" ] && ok=1; done
+    [ "$ok" = 1 ] || echo "$g"
+  done
+}
 
 acha_codex() {
   for c in /usr/local/lib/node_modules/@openai/codex/bin/codex.js /usr/lib/node_modules/@openai/codex/bin/codex.js; do
@@ -96,6 +105,8 @@ if [ "$ACAO" = preparar ]; then
     erro "a conta $PONTE tem poderes de administrador (grupo ou regra do sudo além da nossa); tire antes de seguir"
   fi
   tem_poder "$AGENTE" && erro "a conta $AGENTE tem poderes de administrador (grupo ou regra do sudo); tire antes de seguir"
+  X="$(grupos_extras "$AGENTE")"; [ -z "$X" ] || erro "a conta $AGENTE está em outros grupos ($(echo $X)); ela tem de ser dedicada: sudo gpasswd -d $AGENTE <grupo>"
+  X="$(grupos_extras "$PONTE" "$AGENTE")"; [ -z "$X" ] || erro "a conta $PONTE está em outros grupos ($(echo $X)); ela tem de ser dedicada: sudo gpasswd -d $PONTE <grupo>"
   usermod -aG "$AGENTE" "$PONTE"     # a ponte entra na pasta do agente (lê a memória)
   # /home é do root: o agente não troca a própria casa por um atalho. Mesmo assim, confere antes do chmod.
   [ -d "$CASA" ] && [ ! -L "$CASA" ] && [ "$(stat -c %U "$CASA")" = "$AGENTE" ] || erro "$CASA não é uma pasta comum da conta $AGENTE"
@@ -119,6 +130,13 @@ if [ "$ACAO" = preparar ]; then
 
   # ── A ponte em /opt (do root; a conta da ponte só lê) ────────────────────
   install -d -o root -g root -m 755 "$DIR"
+  # Atualização: a ponte que estava rodando fica guardada como .anterior. Se a
+  # nova não ficar pronta no "ligar", ele volta para ela sozinho.
+  if [ -f "$DIR/ponte.mjs" ] && ! cmp -s "$DIR/ponte.mjs" "$PACOTE/codex/ponte/ponte.mjs"; then
+    install -o root -g root -m 644 "$DIR/ponte.mjs" "$DIR/ponte.mjs.anterior"
+    [ -f "$DIR/VERSAO" ] && install -o root -g root -m 644 "$DIR/VERSAO" "$DIR/VERSAO.anterior"
+    ok "a ponte anterior ficou guardada (volta sozinha se a nova falhar ao ligar)"
+  fi
   install -o root -g root -m 644 "$PACOTE/codex/ponte/ponte.mjs" "$PACOTE/codex/ponte/VERSAO" "$PACOTE/codex/ponte/ponte.env.exemplo" "$DIR/"
   install -d -o "$PONTE" -g "$PONTE" -m 700 "$DIR/estado"
   install -d -o "$PONTE" -g "$AGENTE" -m 730 "$DIR/respostas"
@@ -162,7 +180,10 @@ if [ "$ACAO" = preparar ]; then
     # cria a pasta e copia é a própria conta do agente: o root nunca escreve
     # num caminho que o agente controla. O mkdir falha se a pasta já existir.
     [ -n "$AG_NOME" ] && [ -n "$DONO" ] || erro "falta o batismo: preparar $NOME --agente <Nome do agente> --dono <Nome da pessoa>"
-    MODELO="$(mktemp -d /var/tmp/modelo-agente.XXXXXX)"
+    MODELO="$(mktemp -d /var/tmp/modelo-agente.XXXXXX)"   # nasce 700, só do root
+    # A limpeza vale desde já: erro ou Ctrl+C no meio não deixam a pasta (com o
+    # nome da pessoa e os manuais batizados) esquecida em /var/tmp.
+    trap 'rm -rf "$MODELO"' EXIT
     cp -r "$PACOTE/modelo/." "$MODELO/"
     # Só o motor Codex no Linux: sai o manual do Claude Code e o áudio do Claude
     # (aqui o áudio é da ponte, pela chave da Groq no ponte.env).
@@ -175,7 +196,8 @@ if [ "$ACAO" = preparar ]; then
     SOC="${SOC//<nome>/"$NOME"}"; SOC="${SOC//\{\{NOME\}\}/"$AG_NOME"}"; SOC="${SOC//\{\{DONO\}\}/"$DONO"}"
     printf '%s\n' "$SOC" > "$MODELO/SOCORRO.md"
     rm -f "$MODELO/MANUAL-BASE.md"   # a fonte dos manuais fica no pacote, não na pasta do agente
-    chmod -R a+rX "$MODELO"
+    # Só a conta do agente lê (pelo grupo); as outras contas da máquina, não.
+    chown -R root:"$AGENTE" "$MODELO"; chmod -R u=rwX,g=rX,o= "$MODELO"
     # Copia numa pasta provisória (da conta do agente) e só no fim dá o nome
     # definitivo: uma cópia interrompida nunca vira "pasta do agente que já existe".
     NOVA="$CASA/.agente-novo-$$"
@@ -229,21 +251,34 @@ fi
   || erro "ninguém pareado ainda: rode o pareamento (Parte 6.2 do guia) antes"
 # As contas de novo (alguém pode ter mexido depois do preparar).
 tem_poder "$AGENTE" && erro "a conta $AGENTE ganhou poderes de administrador (grupo ou regra do sudo); tire antes de ligar"
+X="$(grupos_extras "$AGENTE")"; [ -z "$X" ] || erro "a conta $AGENTE entrou em outros grupos ($(echo $X)); tire antes de ligar: sudo gpasswd -d $AGENTE <grupo>"
+X="$(grupos_extras "$PONTE" "$AGENTE")"; [ -z "$X" ] || erro "a conta $PONTE entrou em outros grupos ($(echo $X)); tire antes de ligar: sudo gpasswd -d $PONTE <grupo>"
 R_PONTE="$(regras_sudo "$PONTE")"
 if [ "$(id -u "$PONTE" 2>/dev/null || echo 0)" = 0 ] || id -Gn "$PONTE" | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|root' || [ "$R_PONTE" = ERRO ] || grep -vqE "^[[:space:]]+\($AGENTE\) NOPASSWD: ALL\$" <<<"$R_PONTE"; then
   erro "a conta $PONTE tem poderes além da regra da ponte; confira /etc/sudoers.d e os grupos dela"
 fi
 chown root:"$PONTE" "$DIR/acesso.json"; chmod 640 "$DIR/acesso.json"
 chown root:root "$DIR" "$DIR/ponte.mjs" "$DIR/VERSAO"; chmod 755 "$DIR"; chmod 644 "$DIR/ponte.mjs" "$DIR/VERSAO"
+# Daqui em diante, falha com uma ponte anterior guardada = volta para ela e religa.
+falha() {
+  if [ -f "$DIR/ponte.mjs.anterior" ]; then
+    install -o root -g root -m 644 "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs"
+    [ -f "$DIR/VERSAO.anterior" ] && install -o root -g root -m 644 "$DIR/VERSAO.anterior" "$DIR/VERSAO"
+    rm -f "$DIR/ponte.mjs.anterior" "$DIR/VERSAO.anterior"
+    systemctl restart "ponte-$NOME.service" 2>/dev/null || true
+    echo "↩️  a versão nova falhou: voltei para a ponte anterior e religuei (confira com systemctl status ponte-$NOME)" >&2
+  fi
+  erro "$*"
+}
 systemctl stop "ponte-$NOME.service" 2>/dev/null || true
-sudo -u "$PONTE" "$NODE" "$DIR/ponte.mjs" --conferir || erro "a conferência falhou: leia a mensagem acima"
+sudo -u "$PONTE" "$NODE" "$DIR/ponte.mjs" --conferir || falha "a conferência falhou: leia a mensagem acima"
 systemctl enable "ponte-$NOME.service" >/dev/null 2>&1
 # Pronto de verdade = ESTA partida do serviço (o InvocationID do systemd, sem
 # depender do relógio) escreveu "PONTE-PRONTA" (a 1ª busca no Telegram deu
 # certo: token, Groq, sem 409/401) e continua no ar.
 systemctl restart "ponte-$NOME.service"
 INV="$(systemctl show -p InvocationID --value "ponte-$NOME.service")"
-[ -n "$INV" ] || erro "não consegui identificar a partida do serviço: systemctl status ponte-$NOME"
+[ -n "$INV" ] || falha "não consegui identificar a partida do serviço: systemctl status ponte-$NOME"
 # Prazo do instalador para confirmar a prontidão: 15 min, contados no relógio (não em voltas).
 # Somando os tetos de cada etapa da partida (rede ~30 s, Groq até 3 tentativas ~4 min, versão
 # do Codex 60 s, checagens locais com 30-60 s cada) a conta passa de 8 min num computador antigo.
@@ -254,20 +289,21 @@ while [ "$SECONDS" -lt "$LIMITE" ]; do
   NOVAS="$(journalctl _SYSTEMD_INVOCATION_ID="$INV" --no-pager -o cat 2>&1)" || erro "não consegui ler o registro do serviço: $NOVAS"
   # Parada = a linha "[hora] PONTE-PAROU: ..." que só a própria ponte escreve ao
   # parar (um "❌" vindo de outro programa no registro não conta).
-  if grep -qE '^\[[^]]*\] PONTE-PAROU: ' <<<"$NOVAS"; then grep -E '^\[[^]]*\] PONTE-PAROU: |^   👉 ' <<<"$NOVAS" | tail -2; erro "a ponte parou: leia as linhas acima (e o SOCORRO.md)"; fi
+  if grep -qE '^\[[^]]*\] PONTE-PAROU: ' <<<"$NOVAS"; then grep -E '^\[[^]]*\] PONTE-PAROU: |^   👉 ' <<<"$NOVAS" | tail -2; falha "a ponte parou: leia as linhas acima (e o SOCORRO.md)"; fi
   # A partida mudou (o serviço reiniciou antes de ficar pronto) = ela parou no meio.
   [ "$(systemctl show -p InvocationID --value "ponte-$NOME.service")" = "$INV" ] \
-    || erro "a ponte reiniciou antes de ficar pronta: journalctl -u ponte-$NOME -n 30"
+    || falha "a ponte reiniciou antes de ficar pronta: journalctl -u ponte-$NOME -n 30"
   # Só a linha da própria ponte: "[hora] PONTE-PRONTA: ..." no começo (um caminho
   # com esse texto no meio de outra linha não conta).
   if grep -qE '^\[[^]]*\] PONTE-PRONTA: ' <<<"$NOVAS"; then
     sleep 2
     systemctl is-active --quiet "ponte-$NOME.service" && [ "$(systemctl show -p InvocationID --value "ponte-$NOME.service")" = "$INV" ] \
-      || erro "a ponte caiu logo depois de ligar: journalctl -u ponte-$NOME -n 30"
+      || falha "a ponte caiu logo depois de ligar: journalctl -u ponte-$NOME -n 30"
+    rm -f "$DIR/ponte.mjs.anterior" "$DIR/VERSAO.anterior"   # a nova provou que funciona
     ok "ponte-$NOME ligada (e liga sozinha quando o computador ligar)"; exit 0
   fi
 done
 if systemctl is-active --quiet "ponte-$NOME.service" && [ "$(systemctl show -p InvocationID --value "ponte-$NOME.service")" = "$INV" ]; then
   erro "a ponte está no ar, mas ainda não confirmou em 15 minutos (computador lento ou rede ruim). Acompanhe com: journalctl -fu ponte-$NOME (procure PONTE-PRONTA ou PONTE-PAROU)"
 fi
-erro "a ponte não ficou pronta em 15 minutos: journalctl -u ponte-$NOME -n 30"
+falha "a ponte não ficou pronta em 15 minutos: journalctl -u ponte-$NOME -n 30"

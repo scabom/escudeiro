@@ -12,17 +12,25 @@ do Mac, e a ponte do Codex fica mais robusta.
   `preparar` já batiza o agente (`--agente`, `--dono`, `--personalidade`). Um ou mais agentes por
   máquina. O serviço liga sozinho com o computador e espera a internet no boot.
 - **O agente manda arquivos pelo Telegram** (só no Linux): grava em `saida/` e escreve
-  `[[ENVIAR: nome]]` na resposta. A ponte só manda arquivo comum, da conta do agente, criado na própria
-  resposta, até 50 MB. No Mac fica desligado (ponte e agente na mesma conta).
+  `[[ENVIAR: nome]]` na resposta. A ponte PERGUNTA à dona e só manda depois de um `/enviar` dela (vale
+  10 minutos; `/cancelar` desiste). Só arquivo comum, da conta do agente, criado na própria resposta e sem
+  mudança depois da pergunta, até 50 MB. No Mac fica desligado (ponte e agente na mesma conta).
+- **Contas dedicadas:** o instalador e a ponte recusam conta do agente ou da ponte que esteja em
+  qualquer grupo além do próprio (docker, lxd, adm... dariam poder por outro caminho).
+- **Atualização com volta:** o `preparar` guarda a ponte que estava rodando; se a nova não ficar pronta
+  no `ligar`, ele volta para a anterior e religa.
 
 ### Ponte do Codex (0.7.0)
 - Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela
   (até 15 minutos, no relógio). Ao parar, a ponte escreve `PONTE-PAROU`, no mesmo formato: um "❌" de
   outro programa no registro não vira alarme falso.
-- **Troca de dona protegida:** parear uma pessoa diferente é recusado enquanto a memória da anterior
-  estiver na pasta do agente. Arquive `working-memory.md`, `memoria/` e `diario/` fora dela e confirme
-  com `--parear --memoria-arquivada`.
-- Registro com uma mensagem por linha (texto de fora não imita linhas da ponte).
+- **Um agente = uma pessoa:** a ponte lembra de todas as contas do Telegram que já foram donas
+  (`estado/donas.json`) e recusa parear outra. Outra pessoa = outro agente. A mesma pessoa com uma conta
+  nova do Telegram: `--parear --mesma-pessoa`. Acesso ilegível ou estragado não vale como "ninguém
+  pareado", e o código de pareamento vale pela hora em que foi escrito.
+- Registro com uma mensagem por linha (texto de fora não imita linhas da ponte). No registro do sistema
+  (journal) não vão trechos de conversa nem números de chat: esses detalhes ficam só no `ponte.log`.
+- Tempo esgotado: antes do próximo turno, a ponte confere que não sobrou nenhum processo do agente.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).
 

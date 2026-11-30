@@ -15,7 +15,8 @@ dependências:
    mesma conversa com `codex exec resume`).
 3. Manda a resposta FINAL do agente de volta pelo bot.
 
-Ela já cuida de foto, arquivo (salvos em `entrada/` na pasta do agente), áudio
+Ela já cuida de foto, arquivo (no Mac, salvos em `entrada/` na pasta do agente; no Linux, numa
+pasta de entrada fora dela, que o agente lê: `PASTA_ENTRADA` do `ponte.env`), áudio
 (com a chave da Groq no `ponte.env`, só onde a cerca do Codex consegue
 proteger essa chave: veja o item S3 do Socorro; no Mac, hoje, fica sem áudio), mensagens em rajada, atraso e do comando
 `/nova`. Na primeira mensagem de uma conversa nova, ela cola o
@@ -38,8 +39,7 @@ ponte e agente usam a mesma conta: sem áudio no Codex e sem envio de arquivos.
 - `node ponte.mjs --testar` confere o isolamento de verdade.
 
 ### Ligar no Mac
-A ponte veio de um pacote pensado primeiro para Windows: o `ponte.env.exemplo`
-fala em "Bloco de Notas" e traz um caminho de exemplo do Windows. No Mac:
+No Mac:
 
     cp -R codex/ponte ~/ponte-aurora   # a ponte TEM de ficar FORA da pasta do agente
     cd ~/ponte-aurora
