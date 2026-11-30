@@ -62,6 +62,14 @@ tem_poder() {
   [ "$(regras_sudo "$1")" = NENHUMA ] || return 0
   return 1
 }
+# A volta automática só guarda/restaura ponte a partir da 0.7.2 (a que pede a
+# confirmação por botão antes de mandar arquivo). Compara pelo arquivo VERSAO.
+PISO_VOLTA="0.7.2"
+versao_ok() {   # versao_ok <arquivo VERSAO>
+  local v; v="$(head -c 32 "$1" 2>/dev/null | tr -cd '0-9.')" || return 1
+  [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$PISO_VOLTA" "$v" | sort -V | head -1)" = "$PISO_VOLTA" ]
+}
+
 # Conta dedicada: só os grupos permitidos (o próprio e, para a ponte, o do agente).
 # Qualquer outro (docker, lxd, adm, disk...) pode dar poder por outro caminho.
 grupos_extras() {
@@ -134,9 +142,9 @@ if [ "$ACAO" = preparar ]; then
   # nova não ficar pronta no "ligar", ele volta para ela sozinho. Regras:
   # - um .anterior que já existe NÃO é trocado (ele é a última que ficou pronta;
   #   a de agora ainda não provou nada);
-  # - só guarda ponte que pede o /enviar da dona antes de mandar arquivo.
+  # - só guarda ponte da versão PISO_VOLTA em diante (confirmação por botão).
   if [ -f "$DIR/ponte.mjs" ] && [ ! -f "$DIR/ponte.mjs.anterior" ] && ! cmp -s "$DIR/ponte.mjs" "$PACOTE/codex/ponte/ponte.mjs" \
-     && grep -q 'function respondeAPergunta' "$DIR/ponte.mjs"; then
+     && versao_ok "$DIR/VERSAO"; then
     install -o root -g root -m 644 "$DIR/ponte.mjs" "$DIR/ponte.mjs.anterior"
     [ -f "$DIR/VERSAO" ] && install -o root -g root -m 644 "$DIR/VERSAO" "$DIR/VERSAO.anterior"
     ok "a ponte anterior ficou guardada (volta sozinha se a nova falhar ao ligar)"
@@ -261,20 +269,28 @@ R_PONTE="$(regras_sudo "$PONTE")"
 if [ "$(id -u "$PONTE" 2>/dev/null || echo 0)" = 0 ] || id -Gn "$PONTE" | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|root' || [ "$R_PONTE" = ERRO ] || grep -vqE "^[[:space:]]+\($AGENTE\) NOPASSWD: ALL\$" <<<"$R_PONTE"; then
   erro "a conta $PONTE tem poderes além da regra da ponte; confira /etc/sudoers.d e os grupos dela"
 fi
-chown root:"$PONTE" "$DIR/acesso.json"; chmod 640 "$DIR/acesso.json"
-chown root:root "$DIR" "$DIR/ponte.mjs" "$DIR/VERSAO"; chmod 755 "$DIR"; chmod 644 "$DIR/ponte.mjs" "$DIR/VERSAO"
 # Daqui em diante, falha com uma ponte anterior guardada = volta para ela e religa.
 # A cópia .anterior só é apagada quando uma versão fica pronta de verdade.
 falha() {
-  if [ -f "$DIR/ponte.mjs.anterior" ] && grep -q 'function respondeAPergunta' "$DIR/ponte.mjs.anterior" \
+  if [ -f "$DIR/ponte.mjs.anterior" ] && versao_ok "$DIR/VERSAO.anterior" \
      && ! cmp -s "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs"; then
-    install -o root -g root -m 644 "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs"
-    [ -f "$DIR/VERSAO.anterior" ] && install -o root -g root -m 644 "$DIR/VERSAO.anterior" "$DIR/VERSAO"
-    systemctl restart "ponte-$NOME.service" 2>/dev/null || true
-    echo "↩️  a versão nova falhou: voltei para a ponte anterior e religuei. Confirme com: sudo bash $0 ligar $NOME" >&2
+    if install -o root -g root -m 644 "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs" \
+       && install -o root -g root -m 644 "$DIR/VERSAO.anterior" "$DIR/VERSAO"; then
+      if systemctl restart "ponte-$NOME.service" 2>/dev/null; then
+        echo "↩️  a versão nova falhou: voltei os arquivos para a ponte anterior e pedi para religar." >&2
+        echo "   Ainda NÃO está confirmado que ela ficou pronta: rode de novo  sudo bash $0 ligar $NOME" >&2
+      else
+        echo "↩️  voltei os arquivos para a ponte anterior, mas o serviço NÃO religou: journalctl -u ponte-$NOME -n 30" >&2
+      fi
+    else
+      echo "⚠️  não consegui voltar os arquivos da ponte anterior (ficaram como .anterior em $DIR)" >&2
+    fi
   fi
   erro "$*"
 }
+{ chown root:"$PONTE" "$DIR/acesso.json" && chmod 640 "$DIR/acesso.json" \
+  && chown root:root "$DIR" "$DIR/ponte.mjs" "$DIR/VERSAO" && chmod 755 "$DIR" && chmod 644 "$DIR/ponte.mjs" "$DIR/VERSAO"; } \
+  || falha "não consegui acertar as permissões dos arquivos da ponte em $DIR"
 if systemctl is-active --quiet "ponte-$NOME.service"; then
   systemctl stop "ponte-$NOME.service" || falha "não consegui parar a ponte que estava rodando"
 fi
@@ -284,7 +300,7 @@ systemctl enable "ponte-$NOME.service" >/dev/null 2>&1 || falha "não consegui d
 # depender do relógio) escreveu "PONTE-PRONTA" (a 1ª busca no Telegram deu
 # certo: token, Groq, sem 409/401) e continua no ar.
 systemctl restart "ponte-$NOME.service" || falha "o serviço não partiu: journalctl -u ponte-$NOME -n 30"
-INV="$(systemctl show -p InvocationID --value "ponte-$NOME.service")"
+INV="$(systemctl show -p InvocationID --value "ponte-$NOME.service")" || falha "não consegui consultar o serviço: systemctl status ponte-$NOME"
 [ -n "$INV" ] || falha "não consegui identificar a partida do serviço: systemctl status ponte-$NOME"
 # Prazo do instalador para confirmar a prontidão: 15 min, contados no relógio (não em voltas).
 # Somando os tetos de cada etapa da partida (rede ~30 s, Groq até 3 tentativas ~4 min, versão

@@ -133,9 +133,9 @@ transcrever e não consegui, me manda por texto?"). **Nunca finja que ouviu.**
     novo com `cp` sem `-p`) e, na resposta final, escreva numa linha SOZINHA:
     `[[ENVIAR: nome.pdf]]` (só o nome, sem pasta; um por linha; até 10 por
     resposta; até 50 MB cada). A ponte tira essa linha do texto e PERGUNTA ao
-    dono; o arquivo só vai se ele responder /enviar (em até 10 minutos). Não
-    mexa no arquivo depois de marcar. Nunca escreva essa marca como exemplo ou
-    citação. Nomes simples:
+    dono, numa mensagem com os botões Enviar e Cancelar; o arquivo só vai se
+    ele tocar em Enviar (em até 10 minutos). Não mexa no arquivo depois de
+    marcar. Nunca escreva essa marca como exemplo ou citação. Nomes simples:
     letras, números, ponto, hífen, sublinhado e espaço. Funciona no Linux
     (instalação com duas contas); no Mac a ponte avisa que não deu, então
     explique ao dono. Ferramentas que costumam estar instaladas no Linux:

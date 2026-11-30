@@ -12,28 +12,31 @@ do Mac, e a ponte do Codex fica mais robusta.
   `preparar` já batiza o agente (`--agente`, `--dono`, `--personalidade`). Um ou mais agentes por
   máquina. O serviço liga sozinho com o computador e espera a internet no boot.
 - **O agente manda arquivos pelo Telegram** (só no Linux): grava em `saida/` e escreve
-  `[[ENVIAR: nome]]` na resposta. A ponte PERGUNTA à dona e só manda depois de um `/enviar` digitado
-  por ela DEPOIS da pergunta (encaminhado não vale; prazo de 10 minutos; `/cancelar` desiste). Só arquivo
-  comum, da conta do agente, criado na própria resposta e com os MESMOS bytes da pergunta, até 50 MB. No Mac fica desligado (ponte e agente na mesma conta).
+  `[[ENVIAR: nome]]` na resposta. A ponte PERGUNTA à dona numa mensagem própria com os botões
+  **Enviar** e **Cancelar**; cada pergunta tem um identificador e só a mais recente vale, por 10 minutos,
+  e só o toque do chat autorizado conta. Só arquivo comum, da conta do agente, criado ou alterado durante
+  a resposta (com 10 s de folga) e com os MESMOS bytes da pergunta, até 50 MB. No Mac fica desligado (ponte e agente na mesma conta).
 - **Contas dedicadas:** o instalador recusa (no `preparar` e no `ligar`) a conta do agente em qualquer
   grupo além do próprio, e a da ponte em qualquer grupo além do próprio e do grupo do agente (de que ela
   precisa para ler a memória). Ao ligar, a ponte confere de novo a conta do agente. Grupos como docker,
   lxd e adm dariam poder por outro caminho.
-- **Atualização com volta:** o `preparar` guarda a ponte que estava rodando (só se ela já pede o
-  `/enviar`, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar em qualquer etapa
+- **Atualização com volta:** o `preparar` guarda a ponte que estava rodando (só se ela já pede a
+  confirmação por botão, a partir da 0.7.2, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar em qualquer etapa
   do `ligar`, ele volta para a anterior e religa. A cópia só é apagada quando uma versão fica pronta.
 
-### Ponte do Codex (0.7.1)
+### Ponte do Codex (0.7.2)
 - Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela
   (até 15 minutos, no relógio). Ao parar, a ponte escreve `PONTE-PAROU`, no mesmo formato: um "❌" de
   outro programa no registro não vira alarme falso.
 - **Um agente = uma pessoa:** a ponte lembra de todas as contas do Telegram que já foram donas
   (`estado/donas.json`) e recusa parear outra. Outra pessoa = outro agente. A mesma pessoa com uma conta
-  nova do Telegram: `--parear --mesma-pessoa`. Acesso ilegível ou estragado não vale como "ninguém
+  nova do Telegram: `--parear --mesma-pessoa`. Se a pasta da ponte se perder inteira, o próprio agente
+  denuncia que já foi usado (conversas do Codex dele ou diário na pasta) e a ponte exige `--mesma-pessoa`. Acesso ilegível ou estragado não vale como "ninguém
   pareado", e o código de pareamento vale pela hora em que foi escrito.
 - Registro com uma mensagem por linha (texto de fora não imita linhas da ponte). No registro do sistema
-  (journal) não vão trechos de conversa, números de chat, identificador da conversa, tamanhos nem o
-  caminho da pasta: esses detalhes ficam só no `ponte.log`.
+  (journal) não vão trechos de conversa, números de chat, identificador da conversa, tamanhos nem
+  caminhos: quando roda como serviço, a ponte troca caminhos e números longos por marcadores
+  (`<pasta do agente>`, `<número>`), e o detalhe fica só no `ponte.log`. No terminal aparece completo.
 - Tempo esgotado: antes do próximo turno, a ponte confere que não sobrou nenhum processo do agente.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).
