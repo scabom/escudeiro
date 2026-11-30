@@ -21,8 +21,10 @@ do Mac, e a ponte do Codex fica mais robusta.
   precisa para ler a memória). Ao ligar, a ponte confere de novo a conta do agente. Grupos como docker,
   lxd e adm dariam poder por outro caminho.
 - **Atualização com volta:** o `preparar` guarda a ponte que estava rodando (só se ela já pede a
-  confirmação por botão e as demais travas desta versão, a partir da 0.7.3, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar em qualquer etapa
-  do `ligar`, ele volta para a anterior e religa. A cópia só é apagada quando uma versão fica pronta.
+  confirmação por botão e as demais travas desta versão, a partir da 0.7.3, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar numa etapa
+  do `ligar` depois de parar a ponte antiga, ele volta para a anterior e religa (as conferências de
+  contas e de pareamento, que vêm antes, só param sem mexer em nada; e se o prazo de 15 minutos vencer
+  com a ponte nova no ar mas sem confirmar, ela continua rodando e o instalador manda acompanhar). A cópia só é apagada quando uma versão fica pronta.
 
 ### Ponte do Codex (0.7.3)
 - Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela

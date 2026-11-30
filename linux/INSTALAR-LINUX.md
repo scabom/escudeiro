@@ -198,6 +198,8 @@ manda esse código. Ela recebe "Pareado! ✅". Só esse Telegram vai conseguir f
 (O código vale 10 minutos; se vencer, rode de novo.) Se a ponte disser que "não achou registro de dona"
 (instalação que parou no meio e foi repetida), acrescente `--primeira-vez` se o agente é novo e nunca
 conversou com ninguém; se é a MESMA pessoa recuperando um agente que já usava, `--mesma-pessoa`.
+Atenção: a conversa pelo terminal da Parte 5 já conta como uso. Se ela aconteceu e a ponte recusar o
+`--primeira-vez`, use `--mesma-pessoa` (é a mesma pessoa que conversou no terminal).
 
 ## Parte 7 — Ligar sozinho e primeira conversa
 

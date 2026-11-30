@@ -36,7 +36,10 @@ if [ -e "$TRAVAS" ] || [ -L "$TRAVAS" ]; then
   [ -d "$TRAVAS" ] && [ ! -L "$TRAVAS" ] && [ "$(stat -c '%u:%a' "$TRAVAS")" = "0:700" ] \
     || erro "$TRAVAS existe mas não é uma pasta só do root; confira à mão"
 else
-  mkdir -m 700 "$TRAVAS" || erro "não consegui criar $TRAVAS"
+  # Dois instaladores ao mesmo tempo podem tentar criar: quem perder confere a pasta do outro.
+  mkdir -m 700 "$TRAVAS" 2>/dev/null || true
+  [ -d "$TRAVAS" ] && [ ! -L "$TRAVAS" ] && [ "$(stat -c '%u:%a' "$TRAVAS")" = "0:700" ] \
+    || erro "não consegui criar $TRAVAS como pasta só do root"
 fi
 if [ -e "$TRAVAS/$NOME.lock" ] || [ -L "$TRAVAS/$NOME.lock" ]; then
   [ -f "$TRAVAS/$NOME.lock" ] && [ ! -L "$TRAVAS/$NOME.lock" ] && [ "$(stat -c '%u' "$TRAVAS/$NOME.lock")" = 0 ] \
@@ -257,6 +260,9 @@ if [ "$ACAO" = preparar ]; then
   else
     [ -d "$PASTA" ] && [ ! -L "$PASTA" ] || erro "$PASTA existe mas não é uma pasta comum; confira à mão antes de seguir"
     ok "pasta do agente já existe em $PASTA (não mexi nela)"
+    # Conta criada agora, mas a pasta já estava lá (casa antiga preservada)? Então
+    # há memória de alguém: isto é recuperação, não agente novo. Sem a marca.
+    if [ "$NOVA_CONTA" = 1 ]; then rm -f "$DIR/estado/primeiro-pareamento"; fi
   fi
 
   # ── O serviço que liga sozinho (fica desligado até o "ligar") ───────────

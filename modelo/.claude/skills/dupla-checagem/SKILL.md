@@ -49,7 +49,7 @@ Categorias a listar em privacidade: nomes de pessoas (primeiro nome já conta),
 documentos, contatos, dados bancários e de saúde, credenciais, caminhos com nome
 de usuário, nomes de máquinas, endereços de rede e URLs internas, valores que
 pareçam de extrato real, e **telemetria de base real** (quantidades e datas
-concretas: "187 lançamentos, o mais antigo de junho" é vazamento).
+concretas: "<N> lançamentos, o mais antigo de <mês>" com números reais é vazamento).
 
 ### 4. Da segunda rodada em diante, isole o que é NOVO
 
