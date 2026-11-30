@@ -857,8 +857,9 @@ function agenteJaConversou() {
     const m = /CONVERSAS:(-?\d+)/.exec(out || '');
     return !m || m[1] !== '0';
   }
-  try { return fs.readdirSync(path.join(os.homedir(), '.codex', 'sessions')).length > 0; }
-  catch (e) { return !(e && e.code === 'ENOENT'); }
+  // No Mac a ponte e o agente usam a conta da própria dona, e o Codex dela pode
+  // ter conversas que não são do agente: ali só o diário conta.
+  return false;
 }
 function lerDonas(acessoAtual) {
   let lista = null;
