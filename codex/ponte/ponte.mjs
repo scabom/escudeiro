@@ -81,6 +81,12 @@ const AVISO = CONF.AVISO || 'recebi, já estou pensando... 💭';
 const BUSCA_WEB = (CONF.BUSCA_WEB || 'sim').toLowerCase() !== 'nao';
 const MINUTOS = Math.max(1, parseInt(CONF.LIMITE_MINUTOS || '15', 10) || 15);
 const API = (CONF.TELEGRAM_API || 'https://api.telegram.org').replace(/\/$/, '');
+// O token vai DENTRO do endereço. Endereço malformado faz o erro do fetch
+// repetir a URL inteira (com o token) — então só aceitamos https://<host> limpo.
+function apiValida(u) {
+  try { const x = new URL(u); return x.protocol === 'https:' && !x.username && !x.password && (x.pathname === '/' || x.pathname === '') && !x.search && !x.hash && /^[a-z0-9.-]+$/i.test(x.hostname); }
+  catch { return false; }
+}
 // v0.4.0: áudio. Com a chave da Groq no ponte.env, mensagem de voz vira texto
 // (a ponte transcreve; o Codex nunca vê a chave nem o áudio).
 const GROQ_KEY = CONF.GROQ_API_KEY || '';
@@ -129,8 +135,15 @@ function agora() {
 // caminhos (podem ter o nome da pessoa ou do agente) nem números longos (chat,
 // sessão): viram marcadores genéricos. O ponte.log (privado) fica com tudo.
 // No terminal (pareamento, teste, conferência à mão) aparece completo.
-function paraTela(t) {
+// O token nunca vai para log nenhum, nem por engano (erro de terceiro que
+// repita a URL): troca onde aparecer.
+function semToken(t) {
   t = String(t);
+  try { if (TOKEN && TOKEN.length > 8) t = t.split(TOKEN).join('<token>'); } catch { }
+  return t.replace(/bot\d{5,}:[A-Za-z0-9_-]{20,}/g, 'bot<token>');
+}
+function paraTela(t) {
+  t = semToken(t);
   if (process.stdout.isTTY) return t;
   // Pode ser chamada antes de as constantes existirem (erro bem no começo):
   // cada uma é lida com cuidado.
@@ -160,7 +173,7 @@ function registrarDuplo(publico, privado) {
 }
 
 function registrarSo(msg) {
-  const linha = `[${agora()}] ${msg}`;
+  const linha = `[${agora()}] ${semToken(msg)}`;
   try {
     // Passou de 1 MB, o antigo vira ponte.log.1 (um só) e começa outro.
     if (fs.existsSync(LOG) && fs.statSync(LOG).size > 1024 * 1024) fs.renameSync(LOG, LOG + '.1');
@@ -195,7 +208,7 @@ async function telegram(metodo, params = {}, segundos = 30) {
     const j = await r.json().catch(() => ({ ok: false, error_code: r.status }));
     return j;
   } catch (e) {
-    return { ok: false, description: `${metodo}: ${e.name === 'AbortError' ? 'demorou demais' : e.message}` };
+    return { ok: false, description: `${metodo}: ${e.name === 'AbortError' ? 'demorou demais' : 'falha de rede' + (e && e.cause && typeof e.cause.code === 'string' ? ` (${e.cause.code})` : '')}` };
   } finally {
     clearTimeout(t);
   }
@@ -575,7 +588,7 @@ async function telegramArquivo(metodo, campo, chat, buf, nome, ms) {
     const r = await fetch(`${API}/bot${TOKEN}/${metodo}`, { method: 'POST', body: corpo, signal: ctrl.signal });
     return await r.json().catch(() => ({ ok: false, error_code: r.status }));
   } catch (e) {
-    return { ok: false, description: `${metodo}: ${e.name === 'AbortError' ? 'demorou demais' : e.message}` };
+    return { ok: false, description: `${metodo}: ${e.name === 'AbortError' ? 'demorou demais' : 'falha de rede' + (e && e.cause && typeof e.cause.code === 'string' ? ` (${e.cause.code})` : '')}` };
   } finally { clearTimeout(t); }
 }
 // O ENVIO PRECISA DO SIM DA DONA, POR BOTÃO. A marca [[ENVIAR: nome]] vem do
@@ -647,7 +660,10 @@ async function tratarBotao(cq, permitidos) {
   await resp('Enviando...');
   await tirarBotoes('📎 Enviando...');
   const r = await enviarArquivos(chat, p.arquivos, p.desde, p.ate);
-  if (r.problemas.length) await enviar(chat, `⚠️ Não consegui mandar: ${r.problemas.join('; ')}.`);
+  const mandados = p.arquivos.length - r.problemas.length;
+  await tirarBotoes(r.problemas.length
+    ? `📎 Mandei ${mandados} de ${p.arquivos.length}. Não consegui: ${r.problemas.join('; ')}.`
+    : `📎 Pronto, mandei ${p.arquivos.length === 1 ? 'o arquivo' : `os ${p.arquivos.length} arquivos`} ✅`);
 }
 // Manda os arquivos JÁ CONFIRMADOS (no máximo 10).
 async function enviarArquivos(chat, arquivos, desde, ate) {
@@ -831,8 +847,10 @@ const DONAS_ARQ = path.join(ESTADO, 'donas.json');
 // ele já atendeu alguém. (Na dúvida, conta como usado.)
 function agenteJaConversou() {
   try {
+    // O modelo já vem com diario/LEIA-ME.md, meses/ e semanas/: só conta página
+    // de dia de verdade (AAAA-MM-DD.md).
     const diario = path.join(PASTA_AGENTE, 'diario');
-    if (fs.existsSync(diario) && fs.readdirSync(diario).some(n => !n.startsWith('.'))) return true;
+    if (fs.existsSync(diario) && fs.readdirSync(diario).some(n => /^\d{4}-\d{2}-\d{2}\.md$/.test(n))) return true;
   } catch { return true; }
   if (CONTA) {
     const out = rodarComoAgente('const fs=require("fs"),p=require("path");let n=-1;try{n=fs.readdirSync(p.join(require("os").homedir(),".codex","sessions")).length}catch(e){n=e&&e.code==="ENOENT"?0:-1}console.log("CONVERSAS:"+n)');
@@ -843,7 +861,14 @@ function agenteJaConversou() {
   catch (e) { return !(e && e.code === 'ENOENT'); }
 }
 function lerDonas(acessoAtual) {
-  if (!fs.existsSync(DONAS_ARQ)) {
+  let lista = null;
+  if (fs.existsSync(DONAS_ARQ)) {
+    try { const d = JSON.parse(fs.readFileSync(DONAS_ARQ, 'utf8')); if (Array.isArray(d.donas)) lista = d.donas.map(String); } catch { }
+    if (!lista) morrer('não consegui ler estado/donas.json.', 'não apague esse arquivo: é ele que impede o agente de passar para outra pessoa. Confira as permissões.');
+    if (lista.length) return [...new Set([...lista, ...acessoAtual])];
+  }
+  // Lista ausente OU vazia: vale a mesma desconfiança.
+  {
     // Sem a lista e sem ninguém no acesso, mas com sinal de uso (a ponte já
     // ligou: offset.txt ou conversa guardada)? Não é instalação nova: alguém
     // perdeu os registros. Só segue com a confirmação de quem administra.
@@ -853,11 +878,6 @@ function lerDonas(acessoAtual) {
         'se é a MESMA pessoa de antes, rode: node ponte.mjs --parear --mesma-pessoa. Outra pessoa = crie outro agente.');
     return [...new Set(acessoAtual)];
   }
-  try {
-    const d = JSON.parse(fs.readFileSync(DONAS_ARQ, 'utf8'));
-    if (Array.isArray(d.donas)) return [...new Set([...d.donas.map(String), ...acessoAtual])];
-  } catch { }
-  morrer('não consegui ler estado/donas.json.', 'não apague esse arquivo: é ele que impede o agente de passar para outra pessoa. Confira as permissões.');
 }
 function gravarDonas(lista) {
   // Troca atômica: grava ao lado e renomeia (estado/ é da ponte).
@@ -898,7 +918,9 @@ function conferir(modo) {
   const [maior] = process.versions.node.split('.').map(Number);
   if (maior < 18) morrer(`este Node é o ${process.versions.node}; a ponte precisa do 18 ou mais novo.`, 'instale o Node 22 LTS (nodejs.org).');
   if (!TOKEN || !/^\d+:[\w-]{20,}$/.test(TOKEN)) morrer('o token do bot não está no ponte.env (ou está incompleto).',
-    `abra ${CONF_ARQ} no Bloco de Notas e cole o token do BotFather na linha TELEGRAM_BOT_TOKEN=`);
+    `abra ${CONF_ARQ} num editor de texto e cole o token do BotFather na linha TELEGRAM_BOT_TOKEN=`);
+  if (!apiValida(API)) morrer('o TELEGRAM_API do ponte.env não é um endereço https:// simples.',
+    'deixe a linha TELEGRAM_API vazia (usa o oficial) ou escreva só https://<servidor>, sem caminho.');
   if (modo === 'parear') return;
   if (GROQ_KEY && !/^gsk_[\w-]{20,}$/.test(GROQ_KEY)) console.log('⚠️  A chave da Groq no ponte.env parece incompleta (devia começar com gsk_). Sem ela, a ponte não transcreve áudio.');
 
@@ -1164,13 +1186,13 @@ async function descreverMensagem(m, partes, imagens, marca) {
         : 'a mensagem abaixo é um ÁUDIO dela, transcrito automaticamente. Nomes próprios e números podem ter saído errados: se um erro desses mudar o que você vai fazer, confirme com ela antes.');
       partes.push(texto);
     } catch (e) {
-      registrar(`não consegui transcrever um áudio: ${e.message}`);
+      registrarDuplo('não consegui transcrever um áudio', `não consegui transcrever um áudio: ${e && (e.code || e.message)}`);
       aviso('ela mandou um áudio que eu não consegui transcrever. Avise e peça para mandar de novo ou por texto.');
     }
   }
   try { await descreverAnexos(m, aviso, imagens); }
   catch (e) {
-    registrar(`não consegui baixar um anexo: ${e.message}`);
+    registrarDuplo('não consegui baixar um anexo', `não consegui baixar um anexo: ${e && (e.code || e.message)}`);
     aviso('ela mandou um anexo que eu não consegui baixar; avise e peça pra mandar de novo.');
   }
   if (m.text) partes.push(m.text);

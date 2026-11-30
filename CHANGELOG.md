@@ -37,6 +37,12 @@ do Mac, e a ponte do Codex fica mais robusta.
   (journal) não vão trechos de conversa, números de chat, identificador da conversa, tamanhos nem
   caminhos: quando roda como serviço, a ponte troca caminhos e números longos por marcadores
   (`<pasta do agente>`, `<número>`), e o detalhe fica só no `ponte.log`. No terminal aparece completo.
+  Atenção: isso vale para o que a PONTE escreve. O próprio `sudo` do sistema costuma registrar as linhas
+  de comando que a ponte roda como o agente (com o identificador da conversa e o caminho das imagens
+  recebidas, que pode levar o nome original de um arquivo); quem quiser evitar isso ajusta o registro
+  do sudo da máquina.
+- O token do bot nunca vai para registro nenhum: o `TELEGRAM_API` tem de ser um endereço `https://`
+  simples (senão a ponte não liga) e qualquer texto com o token é trocado por `<token>` antes de gravar.
 - Tempo esgotado: antes do próximo turno, a ponte confere que não sobrou nenhum processo do agente.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).

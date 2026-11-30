@@ -65,9 +65,10 @@ tem_poder() {
 # A volta automática só guarda/restaura ponte a partir da 0.7.2 (a que pede a
 # confirmação por botão antes de mandar arquivo). Compara pelo arquivo VERSAO.
 PISO_VOLTA="0.7.2"
-versao_ok() {   # versao_ok <arquivo VERSAO>
-  local v; v="$(head -c 32 "$1" 2>/dev/null | tr -cd '0-9.')" || return 1
-  [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$PISO_VOLTA" "$v" | sort -V | head -1)" = "$PISO_VOLTA" ]
+versao_ok() {   # versao_ok <arquivo VERSAO>: a linha inteira tem de ser X.Y.Z
+  local v; v="$(head -n 1 "$1" 2>/dev/null | tr -d '\r')" || return 1
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  [ "$(printf '%s\n%s\n' "$PISO_VOLTA" "$v" | sort -V | head -1)" = "$PISO_VOLTA" ]
 }
 
 # Conta dedicada: só os grupos permitidos (o próprio e, para a ponte, o do agente).
@@ -143,10 +144,17 @@ if [ "$ACAO" = preparar ]; then
   # - um .anterior que já existe NÃO é trocado (ele é a última que ficou pronta;
   #   a de agora ainda não provou nada);
   # - só guarda ponte da versão PISO_VOLTA em diante (confirmação por botão).
+  # O par (programa + VERSAO) é gravado em nomes provisórios e só vira
+  # ".anterior" no fim, VERSAO primeiro e o programa por último: o programa
+  # .anterior só existe quando o par está completo. Par incompleto é descartado.
+  if [ -f "$DIR/ponte.mjs.anterior" ] && [ ! -f "$DIR/VERSAO.anterior" ]; then rm -f "$DIR/ponte.mjs.anterior"; fi
+  rm -f "$DIR/ponte.mjs.anterior.novo" "$DIR/VERSAO.anterior.novo"
   if [ -f "$DIR/ponte.mjs" ] && [ ! -f "$DIR/ponte.mjs.anterior" ] && ! cmp -s "$DIR/ponte.mjs" "$PACOTE/codex/ponte/ponte.mjs" \
      && versao_ok "$DIR/VERSAO"; then
-    install -o root -g root -m 644 "$DIR/ponte.mjs" "$DIR/ponte.mjs.anterior"
-    [ -f "$DIR/VERSAO" ] && install -o root -g root -m 644 "$DIR/VERSAO" "$DIR/VERSAO.anterior"
+    install -o root -g root -m 644 "$DIR/ponte.mjs" "$DIR/ponte.mjs.anterior.novo"
+    install -o root -g root -m 644 "$DIR/VERSAO" "$DIR/VERSAO.anterior.novo"
+    mv -f "$DIR/VERSAO.anterior.novo" "$DIR/VERSAO.anterior"
+    mv -f "$DIR/ponte.mjs.anterior.novo" "$DIR/ponte.mjs.anterior"
     ok "a ponte anterior ficou guardada (volta sozinha se a nova falhar ao ligar)"
   fi
   install -o root -g root -m 644 "$PACOTE/codex/ponte/ponte.mjs" "$PACOTE/codex/ponte/VERSAO" "$PACOTE/codex/ponte/ponte.env.exemplo" "$DIR/"
@@ -272,8 +280,10 @@ fi
 # Daqui em diante, falha com uma ponte anterior guardada = volta para ela e religa.
 # A cópia .anterior só é apagada quando uma versão fica pronta de verdade.
 falha() {
+  # Restaura se o PAR guardado é diferente do instalado (permite terminar uma
+  # restauração que parou no meio).
   if [ -f "$DIR/ponte.mjs.anterior" ] && versao_ok "$DIR/VERSAO.anterior" \
-     && ! cmp -s "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs"; then
+     && { ! cmp -s "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs" || ! cmp -s "$DIR/VERSAO.anterior" "$DIR/VERSAO"; }; then
     if install -o root -g root -m 644 "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs" \
        && install -o root -g root -m 644 "$DIR/VERSAO.anterior" "$DIR/VERSAO"; then
       if systemctl restart "ponte-$NOME.service" 2>/dev/null; then
