@@ -29,7 +29,14 @@ ACAO="${1:-}"; NOME="${2:-}"
 # rodam juntos (um apagaria o backup ou o temporário do outro). A trava vale até
 # o script terminar.
 command -v flock >/dev/null || erro "falta o flock (pacote util-linux)"
-exec 9>"/run/lock/escudeiro-$NOME.lock" || erro "não consegui criar a trava em /run/lock"
+# A trava mora numa pasta só do root (nenhuma outra conta cria nem troca o
+# arquivo), e é aberta sem apagar o conteúdo (>>).
+TRAVAS=/run/lock/escudeiro
+install -d -o root -g root -m 700 "$TRAVAS" || erro "não consegui criar $TRAVAS"
+[ -d "$TRAVAS" ] && [ ! -L "$TRAVAS" ] && [ "$(stat -c '%u:%a' "$TRAVAS")" = "0:700" ] \
+  || erro "$TRAVAS não é uma pasta só do root; confira à mão"
+[ ! -L "$TRAVAS/$NOME.lock" ] || erro "a trava $TRAVAS/$NOME.lock virou um atalho; apague à mão"
+exec 9>>"$TRAVAS/$NOME.lock" || erro "não consegui abrir a trava em $TRAVAS"
 flock -n 9 || erro "já tem outra instalação do agente $NOME rodando; espere ela terminar"
 
 # Batismo (só usado quando a pasta do agente ainda não existe).
@@ -233,6 +240,9 @@ if [ "$ACAO" = preparar ]; then
     rm -rf "$MODELO"
     sudo -u "$AGENTE" mv -T "$NOVA" "$PASTA" || erro "não consegui dar o nome final a $PASTA (apague $NOVA e rode de novo)"
     ok "pasta do agente criada em $PASTA"
+    # Agente NOVO, ainda sem dona: o primeiro pareamento não precisa provar que
+    # é "a mesma pessoa" (mesmo que a pessoa converse antes pelo terminal, Parte 5).
+    install -o "$PONTE" -g "$PONTE" -m 600 /dev/null "$DIR/estado/primeiro-pareamento"
   else
     [ -d "$PASTA" ] && [ ! -L "$PASTA" ] || erro "$PASTA existe mas não é uma pasta comum; confira à mão antes de seguir"
     ok "pasta do agente já existe em $PASTA (não mexi nela)"

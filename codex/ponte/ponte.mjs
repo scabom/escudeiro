@@ -6,7 +6,8 @@
 //  Uso:   node ponte.mjs             liga a ponte (fica rodando)
 //         node ponte.mjs --parear    autoriza a dona (na conta DELA): ela manda
 //                                    pro bot o código de 6 dígitos da tela
-//                                    (a MESMA pessoa com outra conta do Telegram:
+//                                    (agente novo no Mac: --parear --primeira-vez;
+//                                    a MESMA pessoa com outra conta do Telegram:
 //                                    --parear --mesma-pessoa; outra pessoa = outro agente)
 //         node ponte.mjs --testar    tenta de verdade o que o agente não pode
 //                                    fazer (abrir pastas de outras contas,
@@ -204,6 +205,7 @@ async function telegram(metodo, params = {}, segundos = 30) {
   try {
     const r = await fetch(`${API}/bot${TOKEN}/${metodo}`, {
       method: 'POST',
+      redirect: 'error',   // nada de seguir para outra origem com o token/os dados
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),
       signal: ctrl.signal,
@@ -249,7 +251,7 @@ async function baixarArquivo(fileId, nomeSugerido, idMensagem) {
   if (!info.ok) throw new Error(info.description || 'getFile falhou');
   // Prazo total de 2 minutos e no máximo 20 MB: um download parado não pode
   // deixar a ponte surda para as outras mensagens.
-  const r = await fetch(`${API}/file/bot${TOKEN}/${info.result.file_path}`, { signal: AbortSignal.timeout(120 * 1000) });
+  const r = await fetch(`${API}/file/bot${TOKEN}/${info.result.file_path}`, { redirect: 'error', signal: AbortSignal.timeout(120 * 1000) });
   if (!r.ok) throw new Error(`download falhou (HTTP ${r.status})`);
   const dados = Buffer.from(await r.arrayBuffer());
   if (dados.length > 20 * 1024 * 1024) throw new Error('arquivo maior que 20 MB');
@@ -426,7 +428,7 @@ function rodarCodex(sessao, pergunta, imagens) {
     const guardar = d => {
       const junto = saida + d.toString();
       if (!sessaoNova) { const m = junto.match(/session id:\s*([0-9a-f-]{36})/i); if (m && UUID.test(m[1])) sessaoNova = m[1]; }
-      saida = junto.slice(-20000);
+      saida = semToken(junto).slice(-20000);   // filtra ANTES de cortar (o corte não parte o token)
     };
     filho.stdout.on('data', guardar);
     filho.stderr.on('data', guardar);
@@ -588,7 +590,7 @@ async function telegramArquivo(metodo, campo, chat, buf, nome, ms) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), Math.max(1000, ms));
   try {
-    const r = await fetch(`${API}/bot${TOKEN}/${metodo}`, { method: 'POST', body: corpo, signal: ctrl.signal });
+    const r = await fetch(`${API}/bot${TOKEN}/${metodo}`, { method: 'POST', body: corpo, redirect: 'error', signal: ctrl.signal });
     return await r.json().catch(() => ({ ok: false, error_code: r.status }));
   } catch (e) {
     return { ok: false, description: `${metodo}: ${e.name === 'AbortError' ? 'demorou demais' : 'falha de rede' + (e && e.cause && typeof e.cause.code === 'string' ? ` (${e.cause.code})` : '')}` };
@@ -851,6 +853,7 @@ function acessoParaParear() {
 // Todas as contas do Telegram que já foram donas deste agente. Fica em estado/
 // (só a ponte escreve) e nunca encolhe. Se ainda não existe, nasce do acesso atual.
 const DONAS_ARQ = path.join(ESTADO, 'donas.json');
+const PRIMEIRO_ARQ = path.join(ESTADO, 'primeiro-pareamento');
 // Segunda cópia FORA da pasta da ponte (e fora do alcance do agente): na casa
 // da conta que roda a ponte, com o nome derivado da pasta do agente. Perder a
 // pasta da ponte não apaga quem já foi dona.
@@ -892,10 +895,20 @@ function lerDonas(acessoAtual) {
     // Sem a lista e sem ninguém no acesso, mas com sinal de uso (a ponte já
     // ligou: offset.txt ou conversa guardada)? Não é instalação nova: alguém
     // perdeu os registros. Só segue com a confirmação de quem administra.
-    const usada = fs.existsSync(path.join(ESTADO, 'offset.txt')) || fs.existsSync(SESSAO_ARQ) || agenteJaConversou();
-    if (!acessoAtual.length && usada && !process.argv.includes('--mesma-pessoa'))
-      morrer('esta ponte já foi usada, mas a lista de donas (estado/donas.json) e o acesso sumiram.',
+    // Exceção: agente recém-criado pelo instalador (marca estado/primeiro-pareamento,
+    // que some no primeiro pareamento e some junto se a pasta da ponte se perder).
+    const recemCriado = fs.existsSync(PRIMEIRO_ARQ) && !fs.existsSync(path.join(ESTADO, 'offset.txt'));
+    const usada = !recemCriado && (fs.existsSync(path.join(ESTADO, 'offset.txt')) || fs.existsSync(SESSAO_ARQ) || agenteJaConversou());
+    if (!acessoAtual.length && !recemCriado && !process.argv.includes('--mesma-pessoa')) {
+      // Sem lista de donas, sem acesso e sem a marca do instalador, a ponte não
+      // tem como PROVAR que o agente é novo (a pasta pode ter mudado de lugar).
+      // Então quem administra diz: --primeira-vez (agente novo, nunca usado) ou
+      // --mesma-pessoa (recuperação, a mesma dona de antes).
+      if (usada) morrer('esta ponte já foi usada, mas a lista de donas e o acesso sumiram.',
         'se é a MESMA pessoa de antes, rode: node ponte.mjs --parear --mesma-pessoa. Outra pessoa = crie outro agente.');
+      if (!process.argv.includes('--primeira-vez')) morrer('não achei registro de dona para este agente.',
+        'agente NOVO, nunca usado: node ponte.mjs --parear --primeira-vez. Recuperação da mesma dona: --parear --mesma-pessoa.');
+    }
     return [...new Set(acessoAtual)];
   }
 }
@@ -1162,6 +1175,7 @@ async function parear() {
       fs.rmSync(SESSAO_ARQ, { force: true });
       gravarDonas([...new Set([...donas, novo])]);   // grava sempre (instalação antiga ganha a lista aqui)
       fs.writeFileSync(ACESSO_ARQ, JSON.stringify({ permitidos: [novo] }, null, 2));
+      fs.rmSync(PRIMEIRO_ARQ, { force: true });   // daqui em diante, só a mesma pessoa
       if (antes.length && !antes.includes(String(m.chat.id))) console.log(`   (quem estava autorizado antes — ${antes.join(', ')} — saiu da lista)`);
       await telegram('getUpdates', { offset, timeout: 0 });   // marca como lida
       fs.writeFileSync(path.join(ESTADO, 'offset.txt'), String(offset));
@@ -1229,7 +1243,7 @@ async function transcrever(m) {
   if ((arq.file_size || 0) > 20 * 1024 * 1024) throw new Error('áudio maior que 20 MB');
   const info = await telegram('getFile', { file_id: arq.file_id });
   if (!info.ok) throw new Error(info.description || 'getFile falhou');
-  const r = await fetch(`${API}/file/bot${TOKEN}/${info.result.file_path}`, { signal: AbortSignal.timeout(120 * 1000) });
+  const r = await fetch(`${API}/file/bot${TOKEN}/${info.result.file_path}`, { redirect: 'error', signal: AbortSignal.timeout(120 * 1000) });
   if (!r.ok) throw new Error(`download falhou (HTTP ${r.status})`);
   const dados = Buffer.from(await r.arrayBuffer());
   // A Groq confere a extensão e recusa ".oga" (o que o Telegram entrega na voz):
@@ -1351,7 +1365,7 @@ async function responder(chat, lote) {
     // No registro do sistema (journal) só o código e o tempo; o trecho da saída,
     // que pode repetir a pergunta ou a transcrição, fica só no ponte.log (privado).
     console.log(`[${agora()}] codex falhou (código ${res.codigo}, ${seg} s): detalhe no ponte.log`);
-    registrarSo(`codex falhou (código ${res.codigo}, ${seg} s): ${res.saida.slice(-300).replace(/\s+/g, ' ')}`);
+    registrarSo(`codex falhou (código ${res.codigo}, ${seg} s): ${semToken(res.saida).slice(-300).replace(/\s+/g, ' ')}`);
     await enviar(chat, '😕 Não consegui responder agora. O erro ficou anotado no registro da ponte. Tenta de novo daqui a pouco?');
     return;
   }

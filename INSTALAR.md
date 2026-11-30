@@ -144,7 +144,7 @@ nos comandos, sem arquivo sem perda na v1.0).
 4. Confira, pareie e ligue:
 
        node ponte.mjs --conferir
-       node ponte.mjs --parear        # mande para o bot o código de 6 dígitos que aparece
+       node ponte.mjs --parear --primeira-vez   # agente novo: mande para o bot o código de 6 dígitos que aparece
        node ponte.mjs --testar
        node ponte.mjs                 # fica rodando; deixe esta janela aberta
 

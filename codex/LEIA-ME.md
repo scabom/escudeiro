@@ -48,7 +48,7 @@ No Mac:
     # edite ponte.env: TELEGRAM_BOT_TOKEN=..., NOME_AGENTE=...,
     #   PASTA_AGENTE=/caminho/completo/da/pasta/do/agente
     node ponte.mjs --conferir
-    node ponte.mjs --parear            # o dono manda pro bot o código de 6 dígitos da tela
+    node ponte.mjs --parear --primeira-vez   # agente novo: o dono manda pro bot o código de 6 dígitos da tela
     node ponte.mjs --testar
     node ponte.mjs                     # liga (fica rodando)
 

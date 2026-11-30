@@ -1,8 +1,7 @@
 # Agradecimentos
 
-O Escudeiro não nasceu do zero. Ele é o molde limpo de um agente pessoal que já
-funciona há meses no dia a dia, e esse agente, por sua vez, se apoiou no trabalho
-de outras pessoas.
+O Escudeiro não nasceu do zero. Ele é o molde limpo de um agente pessoal em uso
+no dia a dia, e esse agente, por sua vez, se apoiou no trabalho de outras pessoas.
 
 ## DG Claw (licença MIT)
 

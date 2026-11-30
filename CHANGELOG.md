@@ -46,8 +46,11 @@ do Mac, e a ponte do Codex fica mais robusta.
   `?` ou `#` (senão a ponte não liga), as chamadas usam só essa origem, e qualquer texto com o token é
   trocado por `<token>` antes de gravar.
 - A lista de donas tem uma segunda cópia fora da pasta da ponte (`~/.config/escudeiro-ponte/` da conta
-  da ponte). Agente recém-criado pelo instalador é marcado como "esperando o primeiro pareamento".
-- Um instalador por agente de cada vez (trava em `/run/lock`).
+  da ponte). Agente recém-criado pelo instalador é marcado como "esperando o primeiro pareamento". Sem
+  lista, sem acesso e sem essa marca, a ponte não adivinha: pede `--primeira-vez` (agente novo, como na
+  instalação manual do Mac) ou `--mesma-pessoa` (recuperação).
+- As chamadas ao Telegram não seguem redirecionamento (nada sai da origem validada).
+- Um instalador por agente de cada vez (trava em `/run/lock/escudeiro/`, pasta só do root).
 - Tempo esgotado: antes do próximo turno, a ponte confere que não sobrou nenhum processo do agente.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).
