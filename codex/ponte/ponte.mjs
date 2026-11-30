@@ -425,17 +425,24 @@ function rodarCodex(sessao, pergunta, imagens) {
     let esgotou = false;
     // O número da conversa sai no COMEÇO da saída. Guardamos só o fim dela
     // (20 mil caracteres), então ele é pescado na hora em que passa.
-    const guardar = d => {
-      const junto = saida + d.toString();
+    // Cada fluxo (saída e erro) é guardado e filtrado SEPARADO: um não intercala
+    // texto no meio de um token que o outro escreve aos pedaços. O token é
+    // trocado ANTES de cortar; só depois os dois são juntados no diagnóstico.
+    const fluxo = { out: '', err: '' };
+    let extra = '';
+    const juntar = () => { saida = `${fluxo.err.slice(-10000)}\n${fluxo.out.slice(-10000)}${extra}`; };
+    const guardar = k => d => {
+      const junto = fluxo[k] + d.toString();
       if (!sessaoNova) { const m = junto.match(/session id:\s*([0-9a-f-]{36})/i); if (m && UUID.test(m[1])) sessaoNova = m[1]; }
-      saida = semToken(junto).slice(-20000);   // filtra ANTES de cortar (o corte não parte o token)
+      fluxo[k] = semToken(junto).slice(-20000);
+      juntar();
     };
-    filho.stdout.on('data', guardar);
-    filho.stderr.on('data', guardar);
+    filho.stdout.on('data', guardar('out'));
+    filho.stderr.on('data', guardar('err'));
     // No Windows, matar só o node deixaria o Codex de verdade (um .exe filho)
     // rodando sozinho. O taskkill /T derruba a árvore inteira.
     const relogio = setTimeout(() => {
-      saida += '\n[ponte] tempo esgotado';
+      extra += '\n[ponte] tempo esgotado'; juntar();
       esgotou = true;
       if (process.platform === 'win32') {
         try { execFileSync('taskkill', ['/pid', String(filho.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { }
@@ -478,7 +485,7 @@ function rodarCodex(sessao, pergunta, imagens) {
         }, 5000).unref();
       }, 30 * 1000).unref();
     }, MINUTOS * 60 * 1000);
-    filho.on('error', e => { saida += `\n[ponte] ${e.message}`; });
+    filho.on('error', e => { extra += `\n[ponte] ${semToken(e.message)}`; juntar(); });
     let terminou = false;
     const terminar = codigo => {
       if (terminou) return;
@@ -1370,6 +1377,9 @@ async function responder(chat, lote) {
     return;
   }
   // v0.7.0: as marcas [[ENVIAR: ...]] saem do texto e viram uma PERGUNTA à dona, com botões.
+  // No Mac a cerca do Codex não impede ler o ponte.env: o token nunca sai na
+  // resposta (nem no Telegram, nem no arquivo de resposta não entregue).
+  res.resposta = semToken(res.resposta);
   const env = proporArquivos(chat, res.resposta, inicio);
   if (env.problemas.length) env.texto += `\n\n⚠️ Não consegui mandar: ${env.problemas.join('; ')}.`;
   let entregue = true;

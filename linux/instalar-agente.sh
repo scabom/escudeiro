@@ -31,11 +31,17 @@ ACAO="${1:-}"; NOME="${2:-}"
 command -v flock >/dev/null || erro "falta o flock (pacote util-linux)"
 # A trava mora numa pasta só do root (nenhuma outra conta cria nem troca o
 # arquivo), e é aberta sem apagar o conteúdo (>>).
-TRAVAS=/run/lock/escudeiro
-install -d -o root -g root -m 700 "$TRAVAS" || erro "não consegui criar $TRAVAS"
-[ -d "$TRAVAS" ] && [ ! -L "$TRAVAS" ] && [ "$(stat -c '%u:%a' "$TRAVAS")" = "0:700" ] \
-  || erro "$TRAVAS não é uma pasta só do root; confira à mão"
-[ ! -L "$TRAVAS/$NOME.lock" ] || erro "a trava $TRAVAS/$NOME.lock virou um atalho; apague à mão"
+TRAVAS=/run/escudeiro   # /run é só do root (o /run/lock pode ser gravável por outros)
+if [ -e "$TRAVAS" ] || [ -L "$TRAVAS" ]; then
+  [ -d "$TRAVAS" ] && [ ! -L "$TRAVAS" ] && [ "$(stat -c '%u:%a' "$TRAVAS")" = "0:700" ] \
+    || erro "$TRAVAS existe mas não é uma pasta só do root; confira à mão"
+else
+  mkdir -m 700 "$TRAVAS" || erro "não consegui criar $TRAVAS"
+fi
+if [ -e "$TRAVAS/$NOME.lock" ] || [ -L "$TRAVAS/$NOME.lock" ]; then
+  [ -f "$TRAVAS/$NOME.lock" ] && [ ! -L "$TRAVAS/$NOME.lock" ] && [ "$(stat -c '%u' "$TRAVAS/$NOME.lock")" = 0 ] \
+    || erro "a trava $TRAVAS/$NOME.lock não é um arquivo comum do root; apague à mão"
+fi
 exec 9>>"$TRAVAS/$NOME.lock" || erro "não consegui abrir a trava em $TRAVAS"
 flock -n 9 || erro "já tem outra instalação do agente $NOME rodando; espere ela terminar"
 
@@ -77,7 +83,7 @@ tem_poder() {
 }
 # A volta automática só guarda/restaura ponte a partir da 0.7.2 (a que pede a
 # confirmação por botão antes de mandar arquivo). Compara pelo arquivo VERSAO.
-PISO_VOLTA="0.7.2"
+PISO_VOLTA="0.7.3"
 versao_ok() {   # versao_ok <arquivo VERSAO>: a linha inteira tem de ser X.Y.Z
   local v; v="$(head -n 1 "$1" 2>/dev/null | tr -d '\r')" || return 1
   [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
@@ -172,6 +178,14 @@ if [ "$ACAO" = preparar ]; then
   fi
   install -o root -g root -m 644 "$PACOTE/codex/ponte/ponte.mjs" "$PACOTE/codex/ponte/VERSAO" "$PACOTE/codex/ponte/ponte.env.exemplo" "$DIR/"
   install -d -o "$PONTE" -g "$PONTE" -m 700 "$DIR/estado"
+  # CONTA DO AGENTE CRIADA AGORA = agente novo, ainda sem dona: marca para o
+  # primeiro pareamento não precisar provar que é "a mesma pessoa" (mesmo que a
+  # pessoa converse antes pelo terminal, Parte 5). Só quando a conta nasceu
+  # nesta execução (conta que já existia = pode ter login e conversas de alguém).
+  # A marca fica na pasta de estado: um "preparar" interrompido e repetido a mantém.
+  if [ "$NOVA_CONTA" = 1 ]; then
+    install -o "$PONTE" -g "$PONTE" -m 600 /dev/null "$DIR/estado/primeiro-pareamento"
+  fi
   install -d -o "$PONTE" -g "$AGENTE" -m 730 "$DIR/respostas"
   if [ ! -f "$DIR/ponte.env" ]; then
     sed -e "s#^PASTA_AGENTE=.*#PASTA_AGENTE=$PASTA#" -e "s#^CONTA_AGENTE=.*#CONTA_AGENTE=$AGENTE#" \
@@ -240,9 +254,6 @@ if [ "$ACAO" = preparar ]; then
     rm -rf "$MODELO"
     sudo -u "$AGENTE" mv -T "$NOVA" "$PASTA" || erro "não consegui dar o nome final a $PASTA (apague $NOVA e rode de novo)"
     ok "pasta do agente criada em $PASTA"
-    # Agente NOVO, ainda sem dona: o primeiro pareamento não precisa provar que
-    # é "a mesma pessoa" (mesmo que a pessoa converse antes pelo terminal, Parte 5).
-    install -o "$PONTE" -g "$PONTE" -m 600 /dev/null "$DIR/estado/primeiro-pareamento"
   else
     [ -d "$PASTA" ] && [ ! -L "$PASTA" ] || erro "$PASTA existe mas não é uma pasta comum; confira à mão antes de seguir"
     ok "pasta do agente já existe em $PASTA (não mexi nela)"

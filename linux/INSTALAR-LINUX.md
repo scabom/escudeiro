@@ -1,6 +1,6 @@
 # Instalar o Escudeiro num computador Linux (motor Codex)
 
-Escudeiro 1.1.0 (ponte 0.7.2). Um computador (pode ser antigo) vira servidor ligado 24 horas, com
+Escudeiro 1.1.0 (ponte 0.7.3). Um computador (pode ser antigo) vira servidor ligado 24 horas, com
 **um ou mais agentes**, um para cada pessoa. Só com o motor Codex (assinatura do ChatGPT).
 Testado no Ubuntu 26.04 (Xubuntu).
 Leva umas 2 horas na primeira vez, mais uns 30 minutos por agente.
@@ -195,7 +195,9 @@ O batismo já foi feito na 4.1. Se quiser conferir o agente antes do Telegram:
 
 Aparece um **código de 6 dígitos**. No celular, a pessoa abre o bot novo, toca em **Iniciar** e
 manda esse código. Ela recebe "Pareado! ✅". Só esse Telegram vai conseguir falar com o agente.
-(O código vale 10 minutos; se vencer, rode de novo.)
+(O código vale 10 minutos; se vencer, rode de novo.) Se a ponte disser que "não achou registro de dona"
+(instalação que parou no meio e foi repetida), acrescente `--primeira-vez` se o agente é novo e nunca
+conversou com ninguém; se é a MESMA pessoa recuperando um agente que já usava, `--mesma-pessoa`.
 
 ## Parte 7 — Ligar sozinho e primeira conversa
 

@@ -21,10 +21,10 @@ do Mac, e a ponte do Codex fica mais robusta.
   precisa para ler a memória). Ao ligar, a ponte confere de novo a conta do agente. Grupos como docker,
   lxd e adm dariam poder por outro caminho.
 - **Atualização com volta:** o `preparar` guarda a ponte que estava rodando (só se ela já pede a
-  confirmação por botão, a partir da 0.7.2, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar em qualquer etapa
+  confirmação por botão e as demais travas desta versão, a partir da 0.7.3, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar em qualquer etapa
   do `ligar`, ele volta para a anterior e religa. A cópia só é apagada quando uma versão fica pronta.
 
-### Ponte do Codex (0.7.2)
+### Ponte do Codex (0.7.3)
 - Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela
   (até 15 minutos, no relógio). Ao parar, a ponte escreve `PONTE-PAROU`, no mesmo formato: um "❌" de
   outro programa no registro não vira alarme falso.
@@ -44,13 +44,15 @@ do Mac, e a ponte do Codex fica mais robusta.
 - O token do bot fica fora dos registros da ponte (journal, `ponte.log` e o diagnóstico
   `codex-ultimo.log`): o `TELEGRAM_API` tem de ser um endereço `https://servidor` simples, sem caminho,
   `?` ou `#` (senão a ponte não liga), as chamadas usam só essa origem, e qualquer texto com o token é
-  trocado por `<token>` antes de gravar.
+  trocado por `<token>` antes de gravar. A resposta do agente também passa por esse filtro antes de ir ao
+  Telegram (no Mac, a cerca do Codex não impede ler o `ponte.env`).
 - A lista de donas tem uma segunda cópia fora da pasta da ponte (`~/.config/escudeiro-ponte/` da conta
-  da ponte). Agente recém-criado pelo instalador é marcado como "esperando o primeiro pareamento". Sem
+  da ponte). Agente cuja conta foi criada AGORA pelo instalador é marcado como "esperando o primeiro
+  pareamento" (conta que já existia não ganha a marca). Sem
   lista, sem acesso e sem essa marca, a ponte não adivinha: pede `--primeira-vez` (agente novo, como na
   instalação manual do Mac) ou `--mesma-pessoa` (recuperação).
 - As chamadas ao Telegram não seguem redirecionamento (nada sai da origem validada).
-- Um instalador por agente de cada vez (trava em `/run/lock/escudeiro/`, pasta só do root).
+- Um instalador por agente de cada vez (trava em `/run/escudeiro/`, pasta e arquivo só do root).
 - Tempo esgotado: antes do próximo turno, a ponte confere que não sobrou nenhum processo do agente.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).
