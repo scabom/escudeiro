@@ -25,6 +25,12 @@ ok() { echo "✅ $*"; }
 ACAO="${1:-}"; NOME="${2:-}"
 [[ "$ACAO" =~ ^(preparar|ligar)$ ]] || erro "uso: sudo bash $0 preparar <nome> --agente <Nome> --dono <Nome> | ligar <nome>"
 [[ "$NOME" =~ ^[a-z][a-z0-9]{1,15}$ ]] || erro "nome inválido: de 2 a 16 letras minúsculas e números, começando por letra, sem acento e sem espaço"
+# Um instalador por agente de cada vez: preparar e ligar do mesmo agente nunca
+# rodam juntos (um apagaria o backup ou o temporário do outro). A trava vale até
+# o script terminar.
+command -v flock >/dev/null || erro "falta o flock (pacote util-linux)"
+exec 9>"/run/lock/escudeiro-$NOME.lock" || erro "não consegui criar a trava em /run/lock"
+flock -n 9 || erro "já tem outra instalação do agente $NOME rodando; espere ela terminar"
 
 # Batismo (só usado quando a pasta do agente ainda não existe).
 AG_NOME=""; DONO=""; PERS="Calmo, direto e gentil. Explica sem complicar e pergunta antes de mexer no que é importante."

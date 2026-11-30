@@ -41,8 +41,13 @@ do Mac, e a ponte do Codex fica mais robusta.
   de comando que a ponte roda como o agente (com o identificador da conversa e o caminho das imagens
   recebidas, que pode levar o nome original de um arquivo); quem quiser evitar isso ajusta o registro
   do sudo da máquina.
-- O token do bot nunca vai para registro nenhum: o `TELEGRAM_API` tem de ser um endereço `https://`
-  simples (senão a ponte não liga) e qualquer texto com o token é trocado por `<token>` antes de gravar.
+- O token do bot fica fora dos registros da ponte (journal, `ponte.log` e o diagnóstico
+  `codex-ultimo.log`): o `TELEGRAM_API` tem de ser um endereço `https://servidor` simples, sem caminho,
+  `?` ou `#` (senão a ponte não liga), as chamadas usam só essa origem, e qualquer texto com o token é
+  trocado por `<token>` antes de gravar.
+- A lista de donas tem uma segunda cópia fora da pasta da ponte (`~/.config/escudeiro-ponte/` da conta
+  da ponte). Agente recém-criado pelo instalador é marcado como "esperando o primeiro pareamento".
+- Um instalador por agente de cada vez (trava em `/run/lock`).
 - Tempo esgotado: antes do próximo turno, a ponte confere que não sobrou nenhum processo do agente.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).

@@ -80,10 +80,13 @@ const REACAO = CONF.REACAO || '👀';
 const AVISO = CONF.AVISO || 'recebi, já estou pensando... 💭';
 const BUSCA_WEB = (CONF.BUSCA_WEB || 'sim').toLowerCase() !== 'nao';
 const MINUTOS = Math.max(1, parseInt(CONF.LIMITE_MINUTOS || '15', 10) || 15);
-const API = (CONF.TELEGRAM_API || 'https://api.telegram.org').replace(/\/$/, '');
+const API_CRU = (CONF.TELEGRAM_API || 'https://api.telegram.org').trim();
+// As chamadas usam só a ORIGEM validada (https://servidor), nunca o texto cru.
+const API = (() => { try { return new URL(API_CRU).origin; } catch { return ''; } })();
 // O token vai DENTRO do endereço. Endereço malformado faz o erro do fetch
 // repetir a URL inteira (com o token) — então só aceitamos https://<host> limpo.
 function apiValida(u) {
+  if (/[?#\s]/.test(u) || !/^https:\/\/[^/]+\/?$/i.test(u)) return false;   // nem "?" ou "#" vazios
   try { const x = new URL(u); return x.protocol === 'https:' && !x.username && !x.password && (x.pathname === '/' || x.pathname === '') && !x.search && !x.hash && /^[a-z0-9.-]+$/i.test(x.hostname); }
   catch { return false; }
 }
@@ -496,7 +499,7 @@ function rodarCodex(sessao, pergunta, imagens) {
       // A saída do Codex repete a pergunta (e a transcrição de um áudio): só
       // guardamos o final dela quando deu erro, para diagnóstico.
       try {
-        if ((codigo ?? 1) !== 0) fs.writeFileSync(path.join(ESTADO, 'codex-ultimo.log'), saida.slice(-3000));
+        if ((codigo ?? 1) !== 0) fs.writeFileSync(path.join(ESTADO, 'codex-ultimo.log'), semToken(saida).slice(-3000));
         else fs.rmSync(path.join(ESTADO, 'codex-ultimo.log'), { force: true });
       } catch { }
       const resposta = lerResposta(resp).trim();
@@ -649,7 +652,13 @@ async function tratarBotao(cq, permitidos) {
   }
   const d = /^(env|can):([0-9a-f]{16})$/.exec(String(cq.data || ''));
   const p = propostas.get(chat);
-  const tirarBotoes = texto => telegram('editMessageText', { chat_id: chat, message_id: msg.message_id, text: texto });
+  // Troca o texto da pergunta (e some com os botões). Se o Telegram recusar, o
+  // aviso vai numa mensagem nova, para nada ficar parado em "Enviando...".
+  const tirarBotoes = async texto => {
+    const r = await telegram('editMessageText', { chat_id: chat, message_id: msg.message_id, text: texto });
+    if (!r.ok) await enviar(chat, texto);
+    return r.ok;
+  };
   if (!d || !p || p.id !== d[2] || p.msg !== msg.message_id || Date.now() > p.vence) {
     await resp('Essa pergunta não vale mais.');
     await tirarBotoes('📎 Essa pergunta não vale mais (passou do prazo ou chegou outra). Peça de novo, se quiser.');
@@ -842,6 +851,20 @@ function acessoParaParear() {
 // Todas as contas do Telegram que já foram donas deste agente. Fica em estado/
 // (só a ponte escreve) e nunca encolhe. Se ainda não existe, nasce do acesso atual.
 const DONAS_ARQ = path.join(ESTADO, 'donas.json');
+// Segunda cópia FORA da pasta da ponte (e fora do alcance do agente): na casa
+// da conta que roda a ponte, com o nome derivado da pasta do agente. Perder a
+// pasta da ponte não apaga quem já foi dona.
+const DONAS_FORA = (() => {
+  let base = PASTA_AGENTE; try { base = fs.realpathSync(PASTA_AGENTE); } catch { }
+  // userInfo (do passwd), não $HOME: com "sudo -u ponte-x" o HOME pode ser de outra conta.
+  return path.join(os.userInfo().homedir, '.config', 'escudeiro-ponte', createHash('sha256').update(base).digest('hex').slice(0, 16) + '.json');
+})();
+function lerListaDonas(arq) {
+  if (!fs.existsSync(arq)) return [];
+  try { const d = JSON.parse(fs.readFileSync(arq, 'utf8')); if (Array.isArray(d.donas)) return d.donas.map(String); } catch { }
+  morrer(`não consegui ler a lista de donas (${arq === DONAS_ARQ ? 'estado/donas.json' : 'cópia em ~/.config/escudeiro-ponte'}).`,
+    'não apague esse arquivo: é ele que impede o agente de passar para outra pessoa. Confira as permissões.');
+}
 // O registro que NÃO some junto com a pasta da ponte: o próprio agente. Se o
 // Codex da conta dele já tem conversas guardadas, ou a pasta dele já tem diário,
 // ele já atendeu alguém. (Na dúvida, conta como usado.)
@@ -862,12 +885,8 @@ function agenteJaConversou() {
   return false;
 }
 function lerDonas(acessoAtual) {
-  let lista = null;
-  if (fs.existsSync(DONAS_ARQ)) {
-    try { const d = JSON.parse(fs.readFileSync(DONAS_ARQ, 'utf8')); if (Array.isArray(d.donas)) lista = d.donas.map(String); } catch { }
-    if (!lista) morrer('não consegui ler estado/donas.json.', 'não apague esse arquivo: é ele que impede o agente de passar para outra pessoa. Confira as permissões.');
-    if (lista.length) return [...new Set([...lista, ...acessoAtual])];
-  }
+  const lista = [...new Set([...lerListaDonas(DONAS_ARQ), ...lerListaDonas(DONAS_FORA)])];
+  if (lista.length) return [...new Set([...lista, ...acessoAtual])];
   // Lista ausente OU vazia: vale a mesma desconfiança.
   {
     // Sem a lista e sem ninguém no acesso, mas com sinal de uso (a ponte já
@@ -881,10 +900,13 @@ function lerDonas(acessoAtual) {
   }
 }
 function gravarDonas(lista) {
-  // Troca atômica: grava ao lado e renomeia (estado/ é da ponte).
-  const tmp = `${DONAS_ARQ}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ donas: lista }, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, DONAS_ARQ);
+  // Troca atômica nas duas cópias: grava ao lado e renomeia.
+  fs.mkdirSync(path.dirname(DONAS_FORA), { recursive: true, mode: 0o700 });
+  for (const arq of [DONAS_FORA, DONAS_ARQ]) {
+    const tmp = `${arq}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ donas: lista }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, arq);
+  }
 }
 
 // A pasta da ponte tem que estar TRANCADA para a conta do agente: ele lê, mas
@@ -920,7 +942,7 @@ function conferir(modo) {
   if (maior < 18) morrer(`este Node é o ${process.versions.node}; a ponte precisa do 18 ou mais novo.`, 'instale o Node 22 LTS (nodejs.org).');
   if (!TOKEN || !/^\d+:[\w-]{20,}$/.test(TOKEN)) morrer('o token do bot não está no ponte.env (ou está incompleto).',
     `abra ${CONF_ARQ} num editor de texto e cole o token do BotFather na linha TELEGRAM_BOT_TOKEN=`);
-  if (!apiValida(API)) morrer('o TELEGRAM_API do ponte.env não é um endereço https:// simples.',
+  if (!API || !apiValida(API_CRU)) morrer('o TELEGRAM_API do ponte.env não é um endereço https:// simples.',
     'deixe a linha TELEGRAM_API vazia (usa o oficial) ou escreva só https://<servidor>, sem caminho.');
   if (modo === 'parear') return;
   if (GROQ_KEY && !/^gsk_[\w-]{20,}$/.test(GROQ_KEY)) console.log('⚠️  A chave da Groq no ponte.env parece incompleta (devia começar com gsk_). Sem ela, a ponte não transcreve áudio.');
@@ -1356,7 +1378,7 @@ async function ligar() {
   if (!eu.ok) checarGetMe(eu);
   const permitidos = new Set(lerAcesso());
   // Instalação de antes da lista de donas: ela nasce aqui, do acesso atual.
-  if (permitidos.size && !fs.existsSync(DONAS_ARQ)) { try { gravarDonas([...permitidos]); } catch (e) { morrer(`não consegui gravar estado/donas.json (${e.code || e.message}).`, 'confira as permissões da pasta estado.'); } }
+  if (permitidos.size && (!fs.existsSync(DONAS_ARQ) || !fs.existsSync(DONAS_FORA))) { try { gravarDonas([...new Set([...lerListaDonas(DONAS_ARQ), ...lerListaDonas(DONAS_FORA), ...permitidos])]); } catch (e) { morrer(`não consegui gravar estado/donas.json (${e.code || e.message}).`, 'confira as permissões da pasta estado.'); } }
   // O offset diz ao Telegram "já li até aqui". Sem ele, toda reinicialização
   // reprocessa o histórico e o agente responde mensagem velha como se fosse nova.
   let offset = parseInt(lerTexto(path.join(ESTADO, 'offset.txt'), '0'), 10) || 0;
