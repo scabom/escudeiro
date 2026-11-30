@@ -138,6 +138,9 @@ tem que sair com ✅.
 2. Nome de exibição: o nome do agente (o mesmo do `--agente` da 4.1).
 3. Nome de usuário terminando em **"bot"**.
 4. Ele responde com o **token** (`1234567890:AAH...`). É a chave do bot: não mande a ninguém.
+   No celular, o token aparece em letra de "código": **um toque simples em cima dele copia só o
+   token** ("Copiado"). Evite passar por bloco de notas (as Notas do iPhone sincronizam com a
+   nuvem); se precisar, apague a nota depois, inclusive de "Apagados Recentemente".
 
 **4.3 Colar o token** (a própria pessoa digita, ali no computador):
 
