@@ -81,7 +81,7 @@ tem_poder() {
   [ "$(regras_sudo "$1")" = NENHUMA ] || return 0
   return 1
 }
-# A volta automática só guarda/restaura ponte a partir da 0.7.2 (a que pede a
+# A volta automática só guarda/restaura ponte a partir da 0.7.3 (a que pede a
 # confirmação por botão antes de mandar arquivo). Compara pelo arquivo VERSAO.
 PISO_VOLTA="0.7.3"
 versao_ok() {   # versao_ok <arquivo VERSAO>: a linha inteira tem de ser X.Y.Z
