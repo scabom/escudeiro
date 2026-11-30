@@ -41,7 +41,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { randomInt, randomBytes } from 'node:crypto';
+import { randomInt, randomBytes, createHash } from 'node:crypto';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
 const VERSAO = (lerTexto(path.join(AQUI, 'VERSAO')) || lerTexto(path.join(AQUI, '..', 'VERSAO'), '?')).trim();
@@ -130,6 +130,14 @@ function registrar(msg) {
   msg = String(msg).replace(/[\r\n]+/g, ' ⏎ ').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
   console.log(`[${agora()}] ${msg}`);
   registrarSo(msg);
+}
+
+// Journal (registro do sistema) × ponte.log (privado, só a ponte lê): número de
+// chat, sessão, tamanhos da conversa e caminhos vão só para o ponte.log.
+function registrarDuplo(publico, privado) {
+  const limpa = t => String(t).replace(/[\r\n]+/g, ' ⏎ ').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
+  console.log(`[${agora()}] ${limpa(publico)}`);
+  registrarSo(limpa(privado));
 }
 
 function registrarSo(msg) {
@@ -554,41 +562,55 @@ async function telegramArquivo(metodo, campo, chat, buf, nome, ms) {
 // modelo, e um modelo pode errar (ou ser induzido por algo que leu). Então a
 // marca só PROPÕE: a ponte confere os arquivos, pergunta no chat e guarda a
 // proposta por 10 minutos. Só um /enviar digitado no chat autorizado manda.
-// O arquivo tem de continuar igual desde a pergunta (mtime até a proposta).
+// Na hora de mandar, cada arquivo tem de ter EXATAMENTE os bytes da pergunta
+// (mesmo hash). E o /enviar só vale se foi digitado (não encaminhado) DEPOIS
+// que a pergunta chegou ao chat.
 const PROPOSTA_PRAZO_MS = 10 * 60 * 1000;
-const propostas = new Map();   // chat → { nomes, desde, ate, vence }
+const propostas = new Map();   // chat → { arquivos: [{nome, hash}], desde, ate, vence, perguntada }
+const hashDe = buf => createHash('sha256').update(buf).digest('hex');
 function proporArquivos(chat, texto, desde) {
   const nomes = [...new Set([...String(texto).matchAll(MARCA_ENVIO)].map(m => m[1].trim()))];
   if (!nomes.length) return { texto, problemas: [] };
   const limpo = String(texto).replace(MARCA_ENVIO, '').replace(/\n{3,}/g, '\n\n').trim();
-  const ok = [], problemas = [];
+  const ok = [], arquivos = [], problemas = [];
   const ate = Date.now();
   for (const nome of nomes.slice(0, 10)) {
     const a = lerArquivoSaida(nome, desde, ate);
     if (a.erro) { problemas.push(`${nome}: ${a.erro}`); registrar(`RECUSADO propor arquivo: ${a.erro}`); continue; }
     ok.push(`${nome} (${Math.max(1, Math.round(a.buf.length / 1024))} KB)`);
+    arquivos.push({ nome, hash: hashDe(a.buf) });
   }
   if (nomes.length > 10) problemas.push('mais de 10 arquivos numa resposta: só os 10 primeiros entram');
   if (!ok.length) { propostas.delete(chat); return { texto: limpo, problemas }; }
-  propostas.set(chat, { nomes: nomes.slice(0, 10), desde, ate, vence: Date.now() + PROPOSTA_PRAZO_MS });
+  // Só os arquivos que APARECERAM na pergunta entram na proposta. Ela só vale
+  // depois que a pergunta for entregue (responder() marca a hora).
+  propostas.set(chat, { arquivos, desde, ate, vence: Date.now() + PROPOSTA_PRAZO_MS, perguntada: 0 });
   registrar(`proposta de envio: ${ok.length} arquivo(s), esperando /enviar`);
   return { texto: `${limpo}\n\n📎 Quero te mandar: ${ok.join(', ')}. Responda /enviar para mandar (vale 10 minutos) ou /cancelar.`.trim(), problemas };
 }
-async function confirmarEnvio(chat) {
+// Vale como resposta à pergunta? Digitada (não encaminhada) e escrita depois
+// que a pergunta foi entregue.
+function respondeAPergunta(p, m) {
+  if (!p || !p.perguntada || Date.now() > p.vence) return false;
+  if (m.forward_origin || m.forward_date || m.forward_from || m.forward_from_chat || m.forward_sender_name) return false;
+  return m.date >= p.perguntada;
+}
+async function confirmarEnvio(chat, m) {
   const p = propostas.get(chat);
+  if (!respondeAPergunta(p, m)) { await enviar(chat, 'Não tenho nenhum arquivo esperando por esse /enviar (ou passou dos 10 minutos, ou ele veio antes da minha pergunta). Peça de novo 🙂'); return; }
   propostas.delete(chat);
-  if (!p || Date.now() > p.vence) { await enviar(chat, 'Não tenho nenhum arquivo esperando para mandar (ou passou dos 10 minutos). Peça de novo 🙂'); return; }
-  const r = await enviarArquivos(chat, p.nomes, p.desde, p.ate);
+  const r = await enviarArquivos(chat, p.arquivos, p.desde, p.ate);
   if (r.problemas.length) await enviar(chat, `⚠️ Não consegui mandar: ${r.problemas.join('; ')}.`);
 }
 // Manda os arquivos JÁ CONFIRMADOS (no máximo 10).
-async function enviarArquivos(chat, nomes, desde, ate) {
+async function enviarArquivos(chat, arquivos, desde, ate) {
   const problemas = [];
   const fim = Date.now() + ENVIO_PRAZO_MS;
-  for (const nome of nomes.slice(0, 10)) {
+  for (const { nome, hash } of arquivos.slice(0, 10)) {
     if (Date.now() >= fim) { problemas.push(`${nome}: passou do tempo de envio (10 min)`); continue; }
     const a = lerArquivoSaida(nome, desde, ate);
     if (a.erro) { problemas.push(`${nome}: ${a.erro}`); registrar(`RECUSADO enviar arquivo: ${a.erro}`); continue; }
+    if (hashDe(a.buf) !== hash) { problemas.push(`${nome}: mudou depois da pergunta (peça de novo)`); registrar('RECUSADO enviar arquivo: conteúdo diferente do perguntado'); continue; }
     const ext = path.extname(nome).toLowerCase();
     // Método próprio (foto, vídeo, áudio) primeiro; se o Telegram recusar o formato, vai como documento.
     const metodos = [];
@@ -679,7 +701,7 @@ async function pensar(pergunta, imagens, marca) {
     // da conversa e pede para a dona mandar de novo. A próxima abre outra.
     const sumiu = /thread\/resume failed|no rollout found for thread id/i;
     if (r.codigo !== 0 && !r.resposta && !r.esgotou && r.segundos < 20 && sumiu.test(r.saida)) {
-      registrar(`conversa ${sessao} não encontrada — a próxima mensagem abre uma nova`);
+      registrarDuplo('conversa guardada não encontrada — a próxima mensagem abre uma nova', `conversa ${sessao} não encontrada — a próxima mensagem abre uma nova`);
       fs.rmSync(SESSAO_ARQ, { force: true });
       r.perdeuFio = true;
     }
@@ -758,7 +780,16 @@ function acessoParaParear() {
 // (só a ponte escreve) e nunca encolhe. Se ainda não existe, nasce do acesso atual.
 const DONAS_ARQ = path.join(ESTADO, 'donas.json');
 function lerDonas(acessoAtual) {
-  if (!fs.existsSync(DONAS_ARQ)) return [...new Set(acessoAtual)];
+  if (!fs.existsSync(DONAS_ARQ)) {
+    // Sem a lista e sem ninguém no acesso, mas com sinal de uso (a ponte já
+    // ligou: offset.txt ou conversa guardada)? Não é instalação nova: alguém
+    // perdeu os registros. Só segue com a confirmação de quem administra.
+    const usada = fs.existsSync(path.join(ESTADO, 'offset.txt')) || fs.existsSync(SESSAO_ARQ);
+    if (!acessoAtual.length && usada && !process.argv.includes('--mesma-pessoa'))
+      morrer('esta ponte já foi usada, mas a lista de donas (estado/donas.json) e o acesso sumiram.',
+        'se é a MESMA pessoa de antes, rode: node ponte.mjs --parear --mesma-pessoa. Outra pessoa = crie outro agente.');
+    return [...new Set(acessoAtual)];
+  }
   try {
     const d = JSON.parse(fs.readFileSync(DONAS_ARQ, 'utf8'));
     if (Array.isArray(d.donas)) return [...new Set([...d.donas.map(String), ...acessoAtual])];
@@ -766,7 +797,10 @@ function lerDonas(acessoAtual) {
   morrer('não consegui ler estado/donas.json.', 'não apague esse arquivo: é ele que impede o agente de passar para outra pessoa. Confira as permissões.');
 }
 function gravarDonas(lista) {
-  fs.writeFileSync(DONAS_ARQ, JSON.stringify({ donas: lista }, null, 2), { mode: 0o600 });
+  // Troca atômica: grava ao lado e renomeia (estado/ é da ponte).
+  const tmp = `${DONAS_ARQ}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ donas: lista }, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, DONAS_ARQ);
 }
 
 // A pasta da ponte tem que estar TRANCADA para a conta do agente: ele lê, mas
@@ -977,13 +1011,14 @@ async function parear() {
   const eu = await telegram('getMe');
   if (!eu.ok) checarGetMe(eu);
   const codigo = String(randomInt(100000, 1000000));
+  const emitido = Math.floor(Date.now() / 1000) - 2;   // mensagem de antes do código não conta (nem como tentativa)
   const vence = Date.now() + 10 * 60 * 1000;   // o código vale 10 minutos
   console.log(`\n🤝 Pareamento do bot @${eu.result.username}`);
   console.log(`   Do Telegram da dona, mande para o bot este código:  ${codigo}\n   Ele vale 10 minutos. Estou esperando...\n`);
   let offset = 0, erradas = 0;
   for (;;) {
     if (Date.now() > vence) morrer('o código venceu (10 minutos).', 'rode de novo para gerar outro.');
-    const r = await telegram('getUpdates', { offset, timeout: Math.max(1, Math.min(50, Math.floor((vence - Date.now()) / 1000))), allowed_updates: ['message'] }, 70);
+    const r = await telegram('getUpdates', { offset, timeout: Math.max(1, Math.min(50, Math.floor((vence - Date.now()) / 1000))), allowed_updates: ['message'] }, Math.max(5, Math.min(70, Math.ceil((vence - Date.now()) / 1000) + 10)));
     if (!r.ok) { if (r.error_code === 409) morrer('outro programa está lendo este bot (erro 409).', 'feche a outra ponte.'); await dormir(3000); continue; }
     for (const u of r.result) {
       offset = u.update_id + 1;
@@ -991,6 +1026,7 @@ async function parear() {
       const quem = [m.from.first_name, m.from.last_name].filter(Boolean).join(' ') + (m.from.username ? ` (@${m.from.username})` : '');
       // A mensagem conta pela hora em que foi ESCRITA: código que chegou depois
       // dos 10 minutos não vale, mesmo que a busca o traga.
+      if (m.date < emitido) continue;
       if (m.date * 1000 > vence) morrer('o código venceu (10 minutos).', 'rode de novo para gerar outro.');
       if ((m.text || '').replace(/\D/g, '') !== codigo) {
         console.log(`   Mensagem de ${quem} sem o código certo: ignorada.`);
@@ -1016,13 +1052,13 @@ async function parear() {
       // algo parar no meio, o pior caso é ninguém pareado (e não o chat novo
       // pendurado na sessão antiga).
       fs.rmSync(SESSAO_ARQ, { force: true });
-      if (!donas.includes(novo)) gravarDonas([...donas, novo]);
+      gravarDonas([...new Set([...donas, novo])]);   // grava sempre (instalação antiga ganha a lista aqui)
       fs.writeFileSync(ACESSO_ARQ, JSON.stringify({ permitidos: [novo] }, null, 2));
       if (antes.length && !antes.includes(String(m.chat.id))) console.log(`   (quem estava autorizado antes — ${antes.join(', ')} — saiu da lista)`);
       await telegram('getUpdates', { offset, timeout: 0 });   // marca como lida
       fs.writeFileSync(path.join(ESTADO, 'offset.txt'), String(offset));
       await enviar(m.chat.id, `Pareado! ✅ Agora eu, ${NOME}, só converso com você.`);
-      console.log(`\n✅ Pronto: ${quem} autorizada. Agora siga o passo a passo (codex/LEIA-ME.md do Escudeiro; no Windows, trancar a pasta: item S4 do Socorro da ponte).\n`);
+      console.log(`\n✅ Pronto: ${quem} autorizada. Agora siga o passo a passo: ${CONTA ? 'Parte 7 do linux/INSTALAR-LINUX.md (ligar)' : 'codex/LEIA-ME.md do Escudeiro'}.\n`);
       process.exit(0);
     }
   }
@@ -1107,7 +1143,7 @@ async function transcrever(m) {
   const texto = (await g.text()).trim();
   if (!g.ok) throw new Error(`Groq recusou (HTTP ${g.status})`);
   if (!texto) throw new Error('transcrição vazia');
-  registrar(`áudio transcrito (${Math.round((arq.duration || 0))} s, ${texto.length} caracteres)`);
+  registrarDuplo('áudio transcrito', `áudio transcrito (${Math.round((arq.duration || 0))} s, ${texto.length} caracteres)`);
   return texto;
 }
 
@@ -1189,7 +1225,7 @@ async function responder(chat, lote) {
     return;
   }
 
-  registrar(`→ ${lote.length} mensagem(ns) de ${chat} (${pedido.pergunta.length} caracteres, ${pedido.imagens.length} imagem(ns))`);
+  registrarDuplo('→ mensagem recebida', `→ ${lote.length} mensagem(ns) de ${chat} (${pedido.pergunta.length} caracteres, ${pedido.imagens.length} imagem(ns))`);
   // Aviso de recebimento ANTES de pensar. Uma resposta pode levar minutos,
   // e silêncio longo é indistinguível de estar quebrado.
   await avisarRecebido(chat, lote);
@@ -1217,7 +1253,11 @@ async function responder(chat, lote) {
   const env = proporArquivos(chat, res.resposta, inicio);
   if (env.problemas.length) env.texto += `\n\n⚠️ Não consegui mandar: ${env.problemas.join('; ')}.`;
   if (!env.texto.trim()) registrar(`← respondido em ${seg} s (sem texto)`);
-  else if (await enviar(chat, env.texto)) registrar(`← respondido em ${seg} s`);
+  else if (await enviar(chat, env.texto)) {
+    registrar(`← respondido em ${seg} s`);
+    const p = propostas.get(chat);
+    if (p && !p.perguntada) p.perguntada = Math.floor(Date.now() / 1000);   // a pergunta chegou: agora o /enviar vale
+  }
   else {
     // A resposta fica guardada: dá para recuperar à mão no estado\.
     try { fs.writeFileSync(path.join(ESTADO, `resposta-nao-entregue-${Date.now()}.txt`), res.resposta); } catch { }
@@ -1231,6 +1271,8 @@ async function ligar() {
   const eu = await telegram('getMe');
   if (!eu.ok) checarGetMe(eu);
   const permitidos = new Set(lerAcesso());
+  // Instalação de antes da lista de donas: ela nasce aqui, do acesso atual.
+  if (permitidos.size && !fs.existsSync(DONAS_ARQ)) { try { gravarDonas([...permitidos]); } catch (e) { morrer(`não consegui gravar estado/donas.json (${e.code || e.message}).`, 'confira as permissões da pasta estado.'); } }
   // O offset diz ao Telegram "já li até aqui". Sem ele, toda reinicialização
   // reprocessa o histórico e o agente responde mensagem velha como se fosse nova.
   let offset = parseInt(lerTexto(path.join(ESTADO, 'offset.txt'), '0'), 10) || 0;
@@ -1272,7 +1314,7 @@ async function ligar() {
   }
   const avisoVersao = avisoDeVersao();
   if (avisoVersao) registrar(`aviso: ${avisoVersao}`);
-  registrar(`ponte v${VERSAO} de pé: @${eu.result.username} → ${PASTA_AGENTE} (busca na web: ${BUSCA_WEB ? 'sim' : 'não'}, áudio: ${GROQ_KEY ? 'sim' : 'não'})`);
+  registrarDuplo(`ponte v${VERSAO} de pé (busca na web: ${BUSCA_WEB ? 'sim' : 'não'}, áudio: ${GROQ_KEY ? 'sim' : 'não'})`, `ponte v${VERSAO} de pé: @${eu.result.username} → ${PASTA_AGENTE} (busca na web: ${BUSCA_WEB ? 'sim' : 'não'}, áudio: ${GROQ_KEY ? 'sim' : 'não'})`);
 
   // Uma busca no Telegram. Erro grave encerra; erro passageiro devolve lista vazia.
   async function buscar(espera) {
@@ -1349,10 +1391,11 @@ async function ligar() {
         registrar('conversa reiniciada a pedido da dona');
       } else if (tipo === 'enviar') {
         await despachar(chat);
-        await confirmarEnvio(chat);
+        await confirmarEnvio(chat, m);
       } else if (tipo === 'cancelar') {
-        propostas.delete(chat);
-        await enviar(chat, 'Combinado, não mando 👍');
+        await despachar(chat);
+        if (respondeAPergunta(propostas.get(chat), m)) { propostas.delete(chat); await enviar(chat, 'Combinado, não mando 👍'); }
+        else await enviar(chat, 'Não tenho nenhum arquivo esperando para cancelar.');
       } else if (tipo === 'start') {
         await enviar(chat, `Oi! Eu sou ${NOME} 😊 Pode falar comigo por aqui.`);
       } else if (tipo === 'audio') {

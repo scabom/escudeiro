@@ -131,8 +131,12 @@ if [ "$ACAO" = preparar ]; then
   # ── A ponte em /opt (do root; a conta da ponte só lê) ────────────────────
   install -d -o root -g root -m 755 "$DIR"
   # Atualização: a ponte que estava rodando fica guardada como .anterior. Se a
-  # nova não ficar pronta no "ligar", ele volta para ela sozinho.
-  if [ -f "$DIR/ponte.mjs" ] && ! cmp -s "$DIR/ponte.mjs" "$PACOTE/codex/ponte/ponte.mjs"; then
+  # nova não ficar pronta no "ligar", ele volta para ela sozinho. Regras:
+  # - um .anterior que já existe NÃO é trocado (ele é a última que ficou pronta;
+  #   a de agora ainda não provou nada);
+  # - só guarda ponte que pede o /enviar da dona antes de mandar arquivo.
+  if [ -f "$DIR/ponte.mjs" ] && [ ! -f "$DIR/ponte.mjs.anterior" ] && ! cmp -s "$DIR/ponte.mjs" "$PACOTE/codex/ponte/ponte.mjs" \
+     && grep -q 'function respondeAPergunta' "$DIR/ponte.mjs"; then
     install -o root -g root -m 644 "$DIR/ponte.mjs" "$DIR/ponte.mjs.anterior"
     [ -f "$DIR/VERSAO" ] && install -o root -g root -m 644 "$DIR/VERSAO" "$DIR/VERSAO.anterior"
     ok "a ponte anterior ficou guardada (volta sozinha se a nova falhar ao ligar)"
@@ -260,23 +264,26 @@ fi
 chown root:"$PONTE" "$DIR/acesso.json"; chmod 640 "$DIR/acesso.json"
 chown root:root "$DIR" "$DIR/ponte.mjs" "$DIR/VERSAO"; chmod 755 "$DIR"; chmod 644 "$DIR/ponte.mjs" "$DIR/VERSAO"
 # Daqui em diante, falha com uma ponte anterior guardada = volta para ela e religa.
+# A cópia .anterior só é apagada quando uma versão fica pronta de verdade.
 falha() {
-  if [ -f "$DIR/ponte.mjs.anterior" ]; then
+  if [ -f "$DIR/ponte.mjs.anterior" ] && grep -q 'function respondeAPergunta' "$DIR/ponte.mjs.anterior" \
+     && ! cmp -s "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs"; then
     install -o root -g root -m 644 "$DIR/ponte.mjs.anterior" "$DIR/ponte.mjs"
     [ -f "$DIR/VERSAO.anterior" ] && install -o root -g root -m 644 "$DIR/VERSAO.anterior" "$DIR/VERSAO"
-    rm -f "$DIR/ponte.mjs.anterior" "$DIR/VERSAO.anterior"
     systemctl restart "ponte-$NOME.service" 2>/dev/null || true
-    echo "↩️  a versão nova falhou: voltei para a ponte anterior e religuei (confira com systemctl status ponte-$NOME)" >&2
+    echo "↩️  a versão nova falhou: voltei para a ponte anterior e religuei. Confirme com: sudo bash $0 ligar $NOME" >&2
   fi
   erro "$*"
 }
-systemctl stop "ponte-$NOME.service" 2>/dev/null || true
+if systemctl is-active --quiet "ponte-$NOME.service"; then
+  systemctl stop "ponte-$NOME.service" || falha "não consegui parar a ponte que estava rodando"
+fi
 sudo -u "$PONTE" "$NODE" "$DIR/ponte.mjs" --conferir || falha "a conferência falhou: leia a mensagem acima"
-systemctl enable "ponte-$NOME.service" >/dev/null 2>&1
+systemctl enable "ponte-$NOME.service" >/dev/null 2>&1 || falha "não consegui deixar a ponte ligando sozinha (systemctl enable)"
 # Pronto de verdade = ESTA partida do serviço (o InvocationID do systemd, sem
 # depender do relógio) escreveu "PONTE-PRONTA" (a 1ª busca no Telegram deu
 # certo: token, Groq, sem 409/401) e continua no ar.
-systemctl restart "ponte-$NOME.service"
+systemctl restart "ponte-$NOME.service" || falha "o serviço não partiu: journalctl -u ponte-$NOME -n 30"
 INV="$(systemctl show -p InvocationID --value "ponte-$NOME.service")"
 [ -n "$INV" ] || falha "não consegui identificar a partida do serviço: systemctl status ponte-$NOME"
 # Prazo do instalador para confirmar a prontidão: 15 min, contados no relógio (não em voltas).
@@ -286,7 +293,7 @@ INV="$(systemctl show -p InvocationID --value "ponte-$NOME.service")"
 LIMITE=$((SECONDS + 900))
 while [ "$SECONDS" -lt "$LIMITE" ]; do
   sleep 3
-  NOVAS="$(journalctl _SYSTEMD_INVOCATION_ID="$INV" --no-pager -o cat 2>&1)" || erro "não consegui ler o registro do serviço: $NOVAS"
+  NOVAS="$(journalctl _SYSTEMD_INVOCATION_ID="$INV" --no-pager -o cat 2>&1)" || falha "não consegui ler o registro do serviço: $NOVAS"
   # Parada = a linha "[hora] PONTE-PAROU: ..." que só a própria ponte escreve ao
   # parar (um "❌" vindo de outro programa no registro não conta).
   if grep -qE '^\[[^]]*\] PONTE-PAROU: ' <<<"$NOVAS"; then grep -E '^\[[^]]*\] PONTE-PAROU: |^   👉 ' <<<"$NOVAS" | tail -2; falha "a ponte parou: leia as linhas acima (e o SOCORRO.md)"; fi
