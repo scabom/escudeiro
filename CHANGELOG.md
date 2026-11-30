@@ -16,7 +16,12 @@ do Mac, e a ponte do Codex fica mais robusta.
   resposta, até 50 MB. No Mac fica desligado (ponte e agente na mesma conta).
 
 ### Ponte do Codex (0.7.0)
-- Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela.
+- Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela
+  (até 15 minutos, no relógio). Ao parar, a ponte escreve `PONTE-PAROU`, no mesmo formato: um "❌" de
+  outro programa no registro não vira alarme falso.
+- **Troca de dona protegida:** parear uma pessoa diferente é recusado enquanto a memória da anterior
+  estiver na pasta do agente. Arquive `working-memory.md`, `memoria/` e `diario/` fora dela e confirme
+  com `--parear --memoria-arquivada`.
 - Registro com uma mensagem por linha (texto de fora não imita linhas da ponte).
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).

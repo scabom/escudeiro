@@ -244,14 +244,17 @@ systemctl enable "ponte-$NOME.service" >/dev/null 2>&1
 systemctl restart "ponte-$NOME.service"
 INV="$(systemctl show -p InvocationID --value "ponte-$NOME.service")"
 [ -n "$INV" ] || erro "não consegui identificar a partida do serviço: systemctl status ponte-$NOME"
-# Prazo do instalador para confirmar a prontidão: 8 min. No pior caso a checagem da Groq tenta
-# 3 vezes (até ~4 min), mais a versão do Codex e as checagens locais, num computador antigo; a 1ª
-# busca no Telegram é curta.
-for _ in $(seq 1 160); do
+# Prazo do instalador para confirmar a prontidão: 15 min, contados no relógio (não em voltas).
+# Somando os tetos de cada etapa da partida (rede ~30 s, Groq até 3 tentativas ~4 min, versão
+# do Codex 60 s, checagens locais com 30-60 s cada) a conta passa de 8 min num computador antigo.
+# Se o prazo vencer com a ponte ainda no ar, ela NÃO é dada como quebrada: o aviso manda acompanhar.
+LIMITE=$((SECONDS + 900))
+while [ "$SECONDS" -lt "$LIMITE" ]; do
   sleep 3
   NOVAS="$(journalctl _SYSTEMD_INVOCATION_ID="$INV" --no-pager -o cat 2>&1)" || erro "não consegui ler o registro do serviço: $NOVAS"
-  # Parada = a linha que a própria ponte escreve ao parar (começa com "❌ "), não um ❌ no meio de texto.
-  if grep -qE '^❌ ' <<<"$NOVAS"; then grep -A1 -E '^❌ ' <<<"$NOVAS" | tail -2; erro "a ponte parou: leia as linhas acima (e o SOCORRO.md)"; fi
+  # Parada = a linha "[hora] PONTE-PAROU: ..." que só a própria ponte escreve ao
+  # parar (um "❌" vindo de outro programa no registro não conta).
+  if grep -qE '^\[[^]]*\] PONTE-PAROU: ' <<<"$NOVAS"; then grep -E '^\[[^]]*\] PONTE-PAROU: |^   👉 ' <<<"$NOVAS" | tail -2; erro "a ponte parou: leia as linhas acima (e o SOCORRO.md)"; fi
   # A partida mudou (o serviço reiniciou antes de ficar pronto) = ela parou no meio.
   [ "$(systemctl show -p InvocationID --value "ponte-$NOME.service")" = "$INV" ] \
     || erro "a ponte reiniciou antes de ficar pronta: journalctl -u ponte-$NOME -n 30"
@@ -264,4 +267,7 @@ for _ in $(seq 1 160); do
     ok "ponte-$NOME ligada (e liga sozinha quando o computador ligar)"; exit 0
   fi
 done
-erro "a ponte não ficou pronta em 8 minutos: journalctl -u ponte-$NOME -n 30"
+if systemctl is-active --quiet "ponte-$NOME.service" && [ "$(systemctl show -p InvocationID --value "ponte-$NOME.service")" = "$INV" ]; then
+  erro "a ponte está no ar, mas ainda não confirmou em 15 minutos (computador lento ou rede ruim). Acompanhe com: journalctl -fu ponte-$NOME (procure PONTE-PRONTA ou PONTE-PAROU)"
+fi
+erro "a ponte não ficou pronta em 15 minutos: journalctl -u ponte-$NOME -n 30"

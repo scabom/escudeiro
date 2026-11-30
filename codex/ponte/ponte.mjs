@@ -6,6 +6,8 @@
 //  Uso:   node ponte.mjs             liga a ponte (fica rodando)
 //         node ponte.mjs --parear    autoriza a dona (na conta DELA): ela manda
 //                                    pro bot o código de 6 dígitos da tela
+//                                    (trocar de dona: --parear --memoria-arquivada,
+//                                    depois de tirar a memória da anterior da pasta)
 //         node ponte.mjs --testar    tenta de verdade o que o agente não pode
 //                                    fazer (abrir pastas de outras contas,
 //                                    escrever fora da cerca) e mostra ✅ / ❌
@@ -141,7 +143,10 @@ function registrarSo(msg) {
 
 function morrer(msg, dica = '') {
   console.error(`\n❌ ${msg}` + (dica ? `\n   👉 ${dica}` : '') + '\n');
-  registrarSo(`PAROU: ${msg}`);
+  // Marca de parada para o instalador, no mesmo formato do PONTE-PRONTA: uma
+  // linha "[hora] PONTE-PAROU: ...", saneada pelo registrar(). Um "❌" vindo de
+  // outro programa no registro do serviço não se confunde com ela.
+  registrar(`PONTE-PAROU: ${msg}`);
   process.exit(1);
 }
 
@@ -918,6 +923,16 @@ async function parear() {
       // Uma dona só: parear de novo SUBSTITUI quem estava autorizado, em vez de
       // somar. E a conversa antiga não passa para a pessoa nova.
       const antes = lerAcesso();
+      // TROCA DE DONA: a memória (working-memory.md, memoria/, diario/) é da
+      // pessoa anterior. Se a ponte só trocasse o acesso, a primeira conversa da
+      // pessoa nova já chegaria com o caderninho da antiga colado. Então a troca
+      // só acontece depois que quem administra a máquina arquivou essa memória
+      // FORA da pasta do agente e confirmou com --memoria-arquivada.
+      if (antes.length && !antes.includes(String(m.chat.id)) && !process.argv.includes('--memoria-arquivada')) {
+        await enviar(m.chat.id, 'Código certo, mas este bot já tem outra dona. A troca precisa ser concluída por quem administra a máquina.');
+        morrer('troca de dona: este agente tem memória da pessoa anterior e ela iria junto para a pessoa nova.',
+          'mova working-memory.md, memoria/ e diario/ da pasta do agente para um arquivo FORA dela (ou apague, se a pessoa anterior concordar) e rode de novo: node ponte.mjs --parear --memoria-arquivada');
+      }
       fs.writeFileSync(ACESSO_ARQ, JSON.stringify({ permitidos: [String(m.chat.id)] }, null, 2));
       fs.rmSync(SESSAO_ARQ, { force: true });
       if (antes.length && !antes.includes(String(m.chat.id))) console.log(`   (quem estava autorizado antes — ${antes.join(', ')} — saiu da lista)`);

@@ -202,7 +202,7 @@ manda esse código. Ela recebe "Pareado! ✅". Só esse Telegram vai conseguir f
     sudo bash linux/instalar-agente.sh ligar <nome>
 
 Ele tranca o pareamento, confere tudo, liga o serviço `ponte-<nome>` e espera a ponte dizer
-`PONTE-PRONTA` (a primeira busca no Telegram deu certo; até 8 minutos num computador antigo). O serviço volta sozinho quando o computador reinicia. Pelo celular:
+`PONTE-PRONTA` (a primeira busca no Telegram deu certo; até 15 minutos num computador antigo). O serviço volta sozinho quando o computador reinicia. Pelo celular:
 
 1. **Conversa:** "oi, quem é você?" → aparece um 👀 e ele responde com o nome escolhido.
    A primeira resposta pode levar um ou dois minutos (computador antigo).
