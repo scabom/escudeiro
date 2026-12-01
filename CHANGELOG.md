@@ -2,29 +2,53 @@
 
 ## 1.1.0
 
-O Escudeiro ganha um jeito de rodar num **computador com Linux** (motor Codex), mais trancado que o
-do Mac, e a ponte do Codex fica mais robusta.
+O Escudeiro ganha o jeito **completo** com duas contas, no **Mac** (motor Codex ou Claude) e num
+**computador com Linux** (motor Codex), e a ponte fica mais robusta.
 
 ### Novo
+- **`mac/`**: instalador (`instalar-agente.sh preparar|token-bot|chave-groq|token-claude|ligar|remover <nome>`) e guia
+  (`INSTALAR-MAC.md`). O mesmo desenho do Linux com contas escondidas do macOS (sem tela de login,
+  sem senha): `ponte-<nome>` guarda o token e a chave da Groq, `agente-<nome>` roda o motor e não lê
+  nada da ponte nem das pastas pessoais (o instalador tira o acesso de "outros" das casas cadastradas em
+  `/Users`). No motor Claude, os hooks ficam desligados e os comandos não recebem o login (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`). A ponte liga
+  pelo `launchd` (LaunchDaemon), no boot, sem ninguém entrar. `remover` desliga e apaga as contas (a
+  memória só com `--apagar-memoria`). Envio de arquivos por botão e áudio funcionam no Mac também.
+- **Motor Claude pela ponte** (`MOTOR=claude` no `ponte.env`, só com a conta separada): quem tem só a
+  assinatura do Claude ganha o mesmo isolamento de quem usa o Codex. A ponte chama o `claude -p` na
+  conta do agente, com a cerca do Claude ligada em toda conversa (comandos sem internet e sem escrever
+  fora da pasta, nada que peça aprovação, sem servidores MCP) e a conversa retomada pelo número dela.
+  Manual próprio (`gerar-manuais.py --motor claude-ponte`). Login pelo token de 1 ano do
+  `claude setup-token` (a conta escondida não tem Chaveiro), guardado com `token-claude`; a prova de
+  segurança com o Claude de verdade é o `ponte.mjs --provar-claude` (com a ponte desligada).
+  As conferências do Claude pegam a mesma trava da ponte (nunca rodam junto com ela), gravam a
+  marca `codex-preso.txt` antes de começar e só a tiram depois de confirmar a conta do agente
+  limpa (Ctrl+C no meio também limpa). O `preparar` de novo para o serviço carregado antes de
+  reescrever o plist; ele volta no `ligar`.
 - **`linux/`**: instalador (`instalar-agente.sh preparar|ligar <nome>`) e guia (`INSTALAR-LINUX.md`).
   Cada agente vive em duas contas: `ponte-<nome>` (só ela lê o `ponte.env` com o token e a chave da
   Groq) e `agente-<nome>` (roda o Codex, sem `sudo`, sem ler a ponte nem as outras pessoas). O
   `preparar` já batiza o agente (`--agente`, `--dono`, `--personalidade`). Um ou mais agentes por
   máquina. O serviço liga sozinho com o computador e espera a internet no boot.
-- **O agente manda arquivos pelo Telegram** (só no Linux): grava em `saida/` e escreve
+- **O agente manda arquivos pelo Telegram** (com a conta separada): grava em `saida/` e escreve
   `[[ENVIAR: nome]]` na resposta. A ponte PERGUNTA à dona numa mensagem própria com os botões
   **Enviar** e **Cancelar**; cada pergunta tem um identificador e só a mais recente vale, por 10 minutos,
   e só o toque do chat autorizado conta. Só arquivo comum, da conta do agente, criado ou alterado durante
-  a resposta (com 10 s de folga) e com os MESMOS bytes da pergunta, até 50 MB. No Mac fica desligado (ponte e agente na mesma conta).
+  a resposta (com 10 s de folga) e com os MESMOS bytes da pergunta, até 50 MB. Só com a conta separada (Mac ou Linux); no jeito simples do Mac fica desligado.
 - **Contas dedicadas:** o instalador recusa (no `preparar` e no `ligar`) a conta do agente em qualquer
   grupo além do próprio, e a da ponte em qualquer grupo além do próprio e do grupo do agente (de que ela
   precisa para ler a memória). Ao ligar, a ponte confere de novo a conta do agente. Grupos como docker,
   lxd e adm dariam poder por outro caminho.
 - **Atualização com volta:** o `preparar` guarda a ponte que estava rodando (só se ela já pede a
-  confirmação por botão e as demais travas desta versão, a partir da 0.7.3, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar numa etapa
+  confirmação por botão e as demais travas desta versão: a partir da 0.7.3 no Linux e da 0.7.5 no Mac, e sem trocar uma cópia guardada que ainda não foi usada); se a nova falhar numa etapa
   do `ligar` depois de parar a ponte antiga, ele volta para a anterior e religa (as conferências de
   contas e de pareamento, que vêm antes, só param sem mexer em nada; e se o prazo de 15 minutos vencer
   com a ponte nova no ar mas sem confirmar, ela continua rodando e o instalador manda acompanhar). A cópia só é apagada quando uma versão fica pronta.
+
+### Ponte (0.7.5)
+- Conta separada também no Mac: acha a conta do agente pelo `dscl`, aceita os grupos que o macOS põe
+  em toda conta (everyone, localaccounts...), entrada em `/Library/Escudeiro/entrada-<nome>`.
+- `MOTOR=codex|claude`; com `claude`, o teste de leitura do `ponte.env` roda como a conta do agente
+  (a barreira é a conta) e o `--testar` mostra os itens do motor escolhido.
 
 ### Ponte do Codex (0.7.3)
 - Linha `PONTE-PRONTA` quando a 1ª busca no Telegram dá certo; o instalador do Linux espera por ela
@@ -56,6 +80,19 @@ do Mac, e a ponte do Codex fica mais robusta.
 - As chamadas ao Telegram não seguem redirecionamento (nada sai da origem validada).
 - Um instalador por agente de cada vez (trava em `/run/escudeiro/`, pasta e arquivo só do root).
 - Tempo esgotado: antes do próximo turno, a ponte confere que não sobrou nenhum processo do agente.
+- Trava da ponte (todos os sistemas): criada já com conteúdo (por link, sem instante vazio) e, a cada
+  batimento, conferida como ainda sendo deste processo. Em disco que não aceita link (exFAT/FAT, pen
+  drive) a ponte não liga e explica por quê.
+- `preparar` do Mac: confere a pasta de registros antes de parar a ponte; se falhar depois de parar,
+  avisa que a ponte ficou desligada e como religar.
+
+### Limitação conhecida
+- A trava da ponte é um arquivo com batimento (desde a 0.5), não a trava do sistema operacional.
+  A criação é segura; a retirada de uma trava velha não é atômica: se duas pontes do MESMO bot
+  ligam no mesmo instante e uma delas encontra uma trava velha (de uma ponte que caiu sem soltar),
+  existe uma janela muito curta em que as duas podem seguir. No Mac e
+  no Linux o serviço do sistema já só roda uma ponte por agente; o caso exige abrir uma segunda à
+  mão no mesmo momento. A troca pela trava do sistema fica para uma próxima versão.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).
 

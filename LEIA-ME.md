@@ -10,13 +10,13 @@ escuta seus áudios e cuida para que nada seu saia da máquina sem você saber.
 
 ## Para quem é
 
-Para quem quer um agente assim e topa seguir um passo a passo no Terminal do
-Mac, com calma. Você não precisa ser programador. Precisa de:
+Para quem quer um agente assim e topa seguir um passo a passo no Terminal, com
+calma. Você não precisa ser programador. Precisa de:
 
 - um **Mac** (macOS) que fique ligado a maior parte do tempo, **ou** um computador com
-  **Linux** (pode ser um notebook antigo) ligado 24 horas, só com o Codex (veja abaixo);
-- uma assinatura do **Claude** com o **Claude Code** (o jeito principal), ou do
-  **ChatGPT** com o **Codex** (o jeito alternativo, com a "ponte");
+  **Linux** (pode ser um notebook antigo) ligado 24 horas;
+- **uma** assinatura de IA: a do **Claude** (com o Claude Code) **ou** a do **ChatGPT**
+  (com o Codex). Não precisa das duas;
 - uma conta no **Telegram** (e um bot, que você cria em 2 minutos no
   @BotFather);
 - se quiser que ele escute áudio: uma chave **grátis** da Groq.
@@ -35,21 +35,27 @@ texto que você pode abrir e ler quando quiser.
 | `ferramentas/gerar-manuais.py` | Gera o manual do Claude Code e o do Codex a partir de uma fonte só, e batiza o seu agente |
 | `mac/launchd/` | As rotinas do macOS: bom-dia, backup, conferência do backup e vigia de atrasos |
 | `codex/` | A ponte Telegram ↔ Codex e o que muda quando o agente roda no Codex |
+| `mac/instalar-agente.sh` | O instalador para Mac (duas contas escondidas por agente, motor Codex ou Claude) e o guia `mac/INSTALAR-MAC.md` |
 | `linux/` | O instalador para Linux (motor Codex, duas contas por agente) e o guia `INSTALAR-LINUX.md` |
-| `INSTALAR.md` | O passo a passo no Mac |
+| `INSTALAR.md` | O jeito simples no Mac, na sua própria conta (sem contas separadas) |
 
 ## Por onde começar
 
-No Mac, abra o `INSTALAR.md` e vá no seu ritmo. No Linux, o `linux/INSTALAR-LINUX.md`. Se algo der errado, o
+No Mac, o caminho recomendado é o `mac/INSTALAR-MAC.md` (o completo, com duas contas). No Linux,
+o `linux/INSTALAR-LINUX.md`. O `INSTALAR.md` é o jeito simples no Mac, na sua própria conta. Se algo der errado, o
 `modelo/TROUBLESHOOTING.md` tem os tropeços mais comuns e o conserto de cada um.
 
-## No Linux: mais trancado, e manda arquivos
+## Duas contas: o token fica longe do agente
 
-No Linux, cada agente vive em **duas contas** do sistema: uma roda a ponte (só ela lê o token do bot e
-a chave da Groq) e a outra roda o Codex, que não consegue ler nada da ponte nem das outras pessoas.
-Por isso lá o áudio funciona com segurança e o agente pode **mandar arquivos** pelo Telegram (PDF,
-Word, planilha, imagem). No Mac, ponte e agente usam a mesma conta: o envio de arquivos fica
-desligado e o áudio, no Codex, também (no Claude Code o áudio funciona normalmente).
+No jeito completo (Mac com `mac/INSTALAR-MAC.md`, ou Linux), cada agente vive em **duas contas**
+do sistema, escondidas: uma roda a ponte (só ela lê o token do bot e a chave da Groq, como um
+cofre) e a outra roda o agente (no Mac, Codex ou Claude; no Linux, Codex), que não consegue ler nada da ponte nem das
+suas pastas. Por isso o áudio funciona com segurança e o agente pode **mandar arquivos** pelo
+Telegram (PDF, Word, planilha, imagem), sempre com um botão "Enviar" seu antes de cada envio.
+
+No jeito simples do Mac (`INSTALAR.md`), tudo roda na sua própria conta: é mais rápido de
+instalar, mas o agente consegue ler o token do bot, e o envio de arquivos fica desligado. Se um
+dia o token vazar, revogue no @BotFather (`/revoke`) e gere outro.
 
 ## Um cuidado importante
 

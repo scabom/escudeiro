@@ -151,7 +151,7 @@ administrador (troque `Agente` pelo nome da conta do agente):
     icacls C:\PonteAgente\estado /grant Agente:(OI)(CI)M
 
 (`*S-1-5-32-544` é o grupo Administradores e `*S-1-5-18` é o Sistema, em
-qualquer idioma do Windows.) O Escudeiro é feito primeiro para o Mac: no
+qualquer idioma do Windows.) O Escudeiro roda no Mac e no Linux: no
 Windows, a ponte não foi testada nesta versão.
 
 ## 3. Onde ficam as habilidades no Codex

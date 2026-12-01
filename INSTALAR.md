@@ -1,7 +1,9 @@
-# Instalar o Escudeiro no Mac
+# Instalar o Escudeiro no Mac (jeito simples)
 
-> Tem um computador com **Linux** (pode ser um notebook antigo) para deixar ligado 24 horas?
-> Use o `linux/INSTALAR-LINUX.md` (motor Codex, mais trancado e com envio de arquivos).
+> **Este é o jeito simples**, na sua própria conta do Mac: o agente consegue ler o token do bot e
+> não manda arquivos. O **recomendado** é o `mac/INSTALAR-MAC.md`: duas contas escondidas, o token
+> longe do agente, envio de arquivos e áudio, com o motor Codex ou Claude. Tem um computador com
+> **Linux** ligado 24 horas? `linux/INSTALAR-LINUX.md`.
 
 Leva uns 30 a 40 minutos, com calma. Os comandos vão no **Terminal** (Cmd +
 Espaço, digite "Terminal", Enter). Cole cada linha inteira e aperte Enter.

@@ -1,6 +1,6 @@
 # Instalar o Escudeiro num computador Linux (motor Codex)
 
-Escudeiro 1.1.0 (ponte 0.7.3). Um computador (pode ser antigo) vira servidor ligado 24 horas, com
+Escudeiro 1.1.0 (ponte 0.7.5). Um computador (pode ser antigo) vira servidor ligado 24 horas, com
 **um ou mais agentes**, um para cada pessoa. Só com o motor Codex (assinatura do ChatGPT).
 Testado no Ubuntu 26.04 (Xubuntu).
 Leva umas 2 horas na primeira vez, mais uns 30 minutos por agente.

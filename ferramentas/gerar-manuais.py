@@ -15,7 +15,8 @@ Uso:
         o AGENTS.md preenchidos e troca os marcadores também no working-memory.md,
         no memoria-sem-perda.json e no escudeiro.conf (se existirem).
         --personalidade-arquivo ARQ lê a personalidade de um arquivo de texto.
-        --motor claude|codex|ambos escolhe qual manual gerar (padrão: ambos).
+        --motor claude|codex|claude-ponte|ambos escolhe qual manual gerar (padrão: ambos =
+        claude + codex; claude-ponte = Claude Code pela ponte, com a conta separada).
 
 Só biblioteca padrão do Python 3.9+.
 """
@@ -30,9 +31,13 @@ RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELO = os.path.join(RAIZ, "modelo")
 FONTE = os.path.join(MODELO, "MANUAL-BASE.md")
 
-ABRE = re.compile(r"^\s*<!--\s*so:(\w+)\s*-->\s*$")
+ABRE = re.compile(r"^\s*<!--\s*so:([\w,-]+)\s*-->\s*$")
 FECHA = re.compile(r"^\s*<!--\s*/so\s*-->\s*$")
-MOTORES = {"claude": "CLAUDE.md", "codex": "AGENTS.md"}
+MOTORES = {"claude": "CLAUDE.md", "codex": "AGENTS.md", "claude-ponte": "CLAUDE.md"}
+# "ambos" = os dois do Mac sem conta separada (Claude Code com plugin + Codex).
+# "claude-ponte" (v1.1) = Claude Code pela ponte, com a conta separada: gera o
+# CLAUDE.md, e por isso nunca entra junto com o "claude".
+AMBOS = ["claude", "codex"]
 
 AVISO = ("<!-- Gerado por ferramentas/gerar-manuais.py a partir de MANUAL-BASE.md. "
          "Não edite à mão: edite a fonte e gere de novo. -->\n")
@@ -54,20 +59,22 @@ def gerar(texto, motor):
         m = ABRE.match(linha)
         if m:
             if dentro:
-                raise SystemExit("linha %d: bloco so:%s aberto dentro de outro (so:%s)" % (n, m.group(1), dentro))
-            if m.group(1) not in MOTORES:
-                raise SystemExit("linha %d: motor desconhecido '%s'" % (n, m.group(1)))
-            dentro = m.group(1)
+                raise SystemExit("linha %d: bloco so:%s aberto dentro de outro (so:%s)" % (n, m.group(1), ",".join(dentro)))
+            lista = m.group(1).split(",")
+            for x in lista:
+                if x not in MOTORES:
+                    raise SystemExit("linha %d: motor desconhecido '%s'" % (n, x))
+            dentro = lista
             continue
         if FECHA.match(linha):
             if not dentro:
                 raise SystemExit("linha %d: '/so' sem bloco aberto" % n)
             dentro = None
             continue
-        if dentro is None or dentro == motor:
+        if dentro is None or motor in dentro:
             saida.append(linha)
     if dentro:
-        raise SystemExit("o arquivo terminou com o bloco so:%s aberto" % dentro)
+        raise SystemExit("o arquivo terminou com o bloco so:%s aberto" % ",".join(dentro))
     # Junta linhas em branco repetidas que sobram onde um bloco saiu.
     corpo = re.sub(r"\n{3,}", "\n\n", "\n".join(saida)).strip() + "\n"
     return corpo
@@ -125,13 +132,13 @@ def main():
     ap.add_argument("--dono", help="nome (ou apelido) do dono")
     ap.add_argument("--personalidade", help="um parágrafo descrevendo a personalidade")
     ap.add_argument("--personalidade-arquivo", help="arquivo de texto com a personalidade")
-    ap.add_argument("--motor", choices=["claude", "codex", "ambos"], default="ambos")
+    ap.add_argument("--motor", choices=["claude", "codex", "claude-ponte", "ambos"], default="ambos")
     a = ap.parse_args()
 
     with open(FONTE, encoding="utf-8") as f:
         base = tirar_cabecalho(f.read())
 
-    motores = list(MOTORES) if a.motor == "ambos" else [a.motor]
+    motores = list(AMBOS) if a.motor == "ambos" else [a.motor]
     destino = os.path.abspath(os.path.expanduser(a.saida)) if a.saida else MODELO
 
     valores = {}
