@@ -44,6 +44,27 @@ O Escudeiro ganha o jeito **completo** com duas contas, no **Mac** (motor Codex 
   contas e de pareamento, que vêm antes, só param sem mexer em nada; e se o prazo de 15 minutos vencer
   com a ponte nova no ar mas sem confirmar, ela continua rodando e o instalador manda acompanhar). A cópia só é apagada quando uma versão fica pronta.
 
+### Ponte (0.7.6)
+- Jeito completo (conta separada), motor **Claude**: a ponte só aceita o Claude Code instalado pelo
+  administrador (`sudo -H npm install -g --prefix /Library/Escudeiro/claude @anthropic-ai/claude-code`), com o
+  arquivo e todas as pastas acima dele do root e sem escrita para outros; nunca o da casa do agente
+  (o agente não consegue mexer no programa que aplica a cerca dele). Guia, Partes 1 e 4.
+- A pasta do agente é conferida antes de cada conversa (pasta de verdade, no lugar combinado, sem
+  atalho), e a pasta temporária `.tmp` também (dele, 700, sem atalho); senão a conversa não começa.
+- Toda partida da ponte (inclusive no boot) prova, com as permissões do agente, que ele não entra
+  nas pastas das outras contas (as cadastradas: pessoas e outros agentes, onde estiverem); senão a
+  ponte não liga. Antes de cada conversa, nenhum processo da conta do agente fica vivo (no Mac, a
+  única exceção é o `/usr/sbin/distnoted` filho do launchd, que o próprio macOS recria para toda
+  conta; a mesma regra vale na limpeza depois de um tempo esgotado e nas conferências do Claude).
+  A lista das pastas vai para a prova pela entrada padrão, não pela linha de comando (se o `sudo`
+  da máquina estiver configurado para gravar a entrada padrão, ela fica nesse registro).
+- Jeito completo, motor **Codex**: a cerca deixa de abrir o `/tmp` e o `TMPDIR` para escrita; o
+  temporário do agente passa a ser `.tmp`, dentro da pasta dele. O `--testar` confere que escrever
+  no `/tmp` do sistema é bloqueado.
+- Instaladores: as pastas pessoais CADASTRADAS das pessoas e dos outros agentes (Mac: contas de
+  número 500 ou mais e `agente-*`; Linux: número 1000 ou mais, casas em `/home` e `agente-*`), onde
+  estiverem, ficam fechadas para "outros" no `preparar` e no `ligar` (a mesma lista que a ponte prova).
+
 ### Ponte (0.7.5)
 - Conta separada também no Mac: acha a conta do agente pelo `dscl`, aceita os grupos que o macOS põe
   em toda conta (everyone, localaccounts...), entrada em `/Library/Escudeiro/entrada-<nome>`.
@@ -86,13 +107,106 @@ O Escudeiro ganha o jeito **completo** com duas contas, no **Mac** (motor Codex 
 - `preparar` do Mac: confere a pasta de registros antes de parar a ponte; se falhar depois de parar,
   avisa que a ponte ficou desligada e como religar.
 
+- **Teste real no Mac**, que pegou o que a revisão não viu:
+  - Uma atualização do macOS **apagou `/Library/Logs`** e o serviço não subia mais
+    (a pasta do registro de erros tinha sumido). O registro de erros do serviço agora fica em
+    `/Library/Escudeiro/registro-ponte-<nome>/`, e, se a pasta sumir mesmo assim, o serviço liga sem ele.
+  - A mesma atualização **trocou o nome completo das contas** (a marca "Escudeiro: ..."), e o
+    `preparar`/`remover` passavam a recusá-las. O `preparar` agora guarda também o identificador
+    único (GeneratedUID) da conta e do grupo, num arquivo do root (`/Library/Escudeiro/.marca-<conta>`),
+    e, com esse arquivo, reconhece a conta SÓ pelo identificador (e devolve a marca); sem ele
+    (instalação anterior), vale a marca, e o arquivo é gravado. O `remover` confere o número da conta
+    (faixa 450-499, único em todos os diretórios do Mac, igual ao do sistema) antes de agir por ele;
+    `ligar`, `token-bot`, `chave-groq` e `token-claude` conferem as duas contas e os dois grupos do
+    mesmo jeito, que nenhuma ganhou poder e que o grupo da ponte (que lê o `ponte.env`) só tem a
+    ponte; a pasta `/Library/Escudeiro` é conferida (root, 755, sem ACL, sem atalho) antes de
+    qualquer ação. Só Mac com contas locais: com diretório de rede/empresa, o instalador para.
+  - Linux e Mac: o grupo da ponte (que lê o `ponte.env`) tem de ter só a ponte, e o do agente (que lê
+    a memória e a entrada) só o agente e a ponte: sem outros membros nem grupos aninhados, número de
+    grupo exclusivo e nenhuma outra conta com ele como grupo principal; senão, o instalador para.
+  - Linux: só contas locais (`/etc/nsswitch.conf`, linhas passwd, group e initgroups, com `files` e
+    `systemd`; o `sss` que o Ubuntu já traz só é aceito com o SSSD sem configuração e parado) e o número de cada conta do
+    Escudeiro tem de ser só dela, conferido no `preparar` e no `ligar`.
+    SOCORRO, item 11.
+  - `remover`: o macOS ressuscitava o `distnoted` da conta logo depois do `pkill`, e o remover
+    parava ("não consegui confirmar que a conta parou"). Agora ele desmonta antes a sessão de
+    sistema da conta (`launchctl bootout user/<número>`).
+  - Guia: `sudo npm install -g` respeitava o `~/.npmrc` de quem instala (o `sudo` do Mac mantém a
+    pasta pessoal) e o Codex ia parar fora de `/usr/local`. Agora:
+    `sudo -H npm install -g --prefix /usr/local @openai/codex@0.172.0`.
+  - Guias (Mac e Linux): a conferência da memória procura no caderninho e em `memoria/` (o agente
+    pode guardar a preferência numa seção, e não no caderninho).
+  - `preparar` de atualização não repete mais os passos da instalação (token, login).
+
+- **Marca do backup fora da pasta do agente:** o `backup.sh` não grava mais o canário em
+  `<pasta do agente>/logs/`. A marca é gerada em `$LOGS`, só DEPOIS de todas as cópias darem certo
+  (origem sumida agora é falha), enviada para `<destino>/marca/<pasta>.txt` e lida de volta pelo
+  `confere-backup.sh` com tamanho limitado, comparada byte a byte com a referência. A marca só sai
+  depois da contagem no destino, e nunca numa pasta de logs que fique dentro da pasta do agente
+  (chamada direta sem a rotina instalada). O `backup.sh` grava também o resultado da última
+  execução (`backup-ultima-execucao.txt`: "EM ANDAMENTO" no começo, OK ou FALHA no fim), e a
+  conferência só dá OK se ela terminou bem e se a cópia da pasta do agente está visível no
+  destino. A espera da conferência (até 45 min, quando o Mac liga atrasado) também usa só esse
+  arquivo, nunca contagem de linhas do log. O backup de verdade só roda pela rotina instalada (com `ESCUDEIRO_LOGS` fora da pasta
+  do agente); chamado direto, ele se recusa e explica.
+- **Backup mais cuidadoso com a configuração e com o que vai ao Telegram:** recusa rodar (e o
+  instalador recusa instalar) se um arquivo de segredo (token do bot, lista de acesso, token do
+  Claude), a pasta de pareamento do plugin do Telegram ou a configuração do rclone estiver dentro
+  de uma pasta do backup (ou uma pasta do backup estiver dentro deles),
+  conferindo o caminho como o sistema o abre; as pastas do `BACKUP_ORIGENS` têm de ser caminho
+  absoluto (ou `~/...`); o bom-dia lê o resultado da última execução do backup (não mistura uma
+  falha com uma nova tentativa que deu certo);
+  `CLAUDE_TOKEN_ARQUIVO` agora tem de ser caminho absoluto (ou `~/...`) e fora da pasta do agente, recusa nomes de destino que só
+  diferem por maiúsculas, e os avisos levam só o tipo e a quantidade de falhas (nomes, caminhos e o
+  erro do rclone ficam no log local). O modo de teste (`BACKUP_TESTE_DESTINO`) só simula a falha:
+  não chama o rclone. Backups antigos deixam um
+  `logs/backup-canario.txt` sem uso no destino; pode apagar.
+- **Testes das rotinas do Mac pela cópia instalada:** o `INSTALAR.md` e o `mac/launchd/LEIA-ME.md`
+  testam bom-dia, aviso e backup com os scripts de `~/Library/Application Support/Escudeiro/`,
+  nunca com os da pasta do agente (o Codex roda cercado mesmo na sua conta; um script alterado por
+  ele rodaria fora da cerca no teste).
+
 ### Limitação conhecida
+- `conferir-antes-do-github.sh` é uma triagem, não uma garantia: a busca por conteúdo ignora
+  arquivos binários e as extensões que ele exclui, e as mensagens conferidas são as dos commits
+  (a mensagem e o autor de uma etiqueta anotada publicada ficam de fora). "LIMPO" quer dizer
+  "nada achado nessa cobertura".
+- **Motor Claude, configuração da conta:** o login do Claude fica no `~/.claude/settings.json` da
+  conta do agente, e o Claude lê esse arquivo. A ponte passa as próprias configurações (cerca, sem
+  ganchos, sem MCP) por cima, mas outras chaves que o Claude aceite ali não são controladas por ela.
+  Isolar a configuração e entregar o login por outro canal fica para o 2.0.
+- **Modelo de ameaça (decisão do projeto):** o Escudeiro protege a pessoa **do agente** (e de quem
+  tentar manipulá-lo pelo Telegram, por arquivo ou página). Quem administra o computador é de
+  confiança. O instalador confere contas, grupos, números e permissões (e para se algo não bate), mas
+  um administrador que altere de propósito as contas ou grupos escondidos (criar outra conta ou
+  grupo com o mesmo número, pôr membros a mais) consegue desfazer a cerca. Os guias dizem isso.
 - A trava da ponte é um arquivo com batimento (desde a 0.5), não a trava do sistema operacional.
   A criação é segura; a retirada de uma trava velha não é atômica: se duas pontes do MESMO bot
   ligam no mesmo instante e uma delas encontra uma trava velha (de uma ponte que caiu sem soltar),
   existe uma janela muito curta em que as duas podem seguir. No Mac e
   no Linux o serviço do sistema já só roda uma ponte por agente; o caso exige abrir uma segunda à
   mão no mesmo momento. A troca pela trava do sistema fica para uma próxima versão.
+- **Backup e conferência sem trava compartilhada:** os dois se coordenam só pelo arquivo de
+  resultado (`backup-ultima-execucao.txt`). Ficam três casos raros, de horário ou de ação do
+  administrador, que podem render um aviso a mais ou a menos num dia (nenhum dá ao agente acesso
+  fora da cerca): (1) um backup que atravessa a meia-noite enquanto a conferência espera pode ser
+  acusado como "não rodou", ou o inverso, a marca ficar com a data do dia anterior; (2) um backup
+  novo que começa no instante entre a última leitura da conferência e o registro do OK não é visto
+  por ela; (3) se o administrador travar o arquivo de resultado (por exemplo, marcá-lo como
+  imutável), uma execução que não consegue substituí-lo aborta e avisa, mas a conferência ainda
+  pode aceitar o OK anterior do mesmo dia. Uma trava compartilhada entre as duas rotinas fica
+  para o 2.0.
+- **Prévia do instalador e arquivos da pasta do agente:** a prévia lê o `escudeiro.conf` e compara os
+  scripts da pasta do agente com os do pacote. Se o agente trocar esses arquivos por um FIFO ou um
+  arquivo enorme, a prévia pode travar ou demorar; não há ganho de acesso (a configuração passa
+  pelas mesmas checagens e só chaves conhecidas são aceitas). Leitura sem seguir atalho e com
+  limite fica para o 2.0.
+- **Lembretes e mudança de horário de verão:** a contagem de dias usa segundos entre meias-noites
+  locais; num dia de mudança de horário um lembrete pode sair um dia antes ou depois.
+- **Lembrete avulso muito longo:** um lembrete "a cada N dias" com texto maior que o limite de uma
+  mensagem do Telegram não é dividido e falha na entrega (o vigia avisa a falha).
+- **Duas instalações das rotinas ao mesmo tempo, para o mesmo agente:** cada execução usa arquivos
+  temporários próprios, mas não há trava entre elas; rode o instalador uma vez de cada vez.
 - Checagem da chave da Groq tenta 3 vezes antes de desistir (boot lento).
 - `ponte.env.exemplo` sem exemplos do Windows; campos do Linux (`CONTA_AGENTE`, `PASTA_ENTRADA`).
 

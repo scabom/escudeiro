@@ -165,15 +165,11 @@ nos comandos, sem arquivo sem perda na v1.0).
 ## Parte D — as rotinas do Mac (bom-dia, backup e vigias)
 
 ### D1. Bom-dia e lembretes
-Teste sem enviar:
+O Telegram já está no `escudeiro.conf` (Parte C). O teste vem na D3, depois de instalar: ele roda a
+CÓPIA instalada, nunca os scripts da pasta do agente (que o agente pode alterar).
 
-    SEM_ENVIO=1 bash ~/agentes/aurora/ferramentas/bom-dia.sh
-
-E com envio de verdade (tem de chegar no Telegram):
-
-    bash ~/agentes/aurora/ferramentas/avisar-telegram.sh "teste do Escudeiro"
-
-Se o chat não for achado sozinho, ponha o número do seu chat em
+Se o chat não for achado sozinho, confira primeiro o pareamento (com a ponte, o chat vem do
+`acesso.json` dela e o `TELEGRAM_CHAT_ID` é ignorado). Sem a ponte, ponha o número do seu chat em
 `TELEGRAM_CHAT_ID` no `escudeiro.conf`.
 
 ### D2. Backup (opcional)
@@ -182,8 +178,7 @@ Se o chat não for achado sozinho, ponha o número do seu chat em
    um client_id próprio com o escopo `drive.file`.
 2. No `escudeiro.conf`: `BACKUP_DESTINO="<nome do remote>:Backup-Aurora"` (e, se
    quiser, outras pastas em `BACKUP_ORIGENS`).
-3. Teste: `bash ~/agentes/aurora/ferramentas/backup.sh` e depois
-   `bash ~/agentes/aurora/ferramentas/confere-backup.sh`.
+3. O teste vem na D3, com a cópia instalada.
 
 O arquivo sem perda (`~/Arquivo-Aurora`) NÃO entra no backup por padrão: é
 conversa privada.
@@ -203,6 +198,24 @@ pacote e uma cópia conferida do `escudeiro.conf` para
 `~/Library/Application Support/Escudeiro/`, onde o agente não escreve. Por
 isso, **mudou o `escudeiro.conf` ou atualizou o Escudeiro? Rode o instalador
 de novo** (com `--ligar`). Horários e detalhes em `mac/launchd/LEIA-ME.md`.
+
+**Testar** (sempre com a CÓPIA instalada, nunca com os scripts da pasta do agente: o agente pode
+mudar os de lá, e um teste rodaria o código dele fora da cerca). No mesmo Terminal:
+
+    E="$HOME/Library/Application Support/Escudeiro/com.escudeiro.aurora"
+    rotina() { ( cd "$E" && env -i HOME="$HOME" LANG=pt_BR.UTF-8 SEM_ENVIO="${SEM_ENVIO:-}" \
+        PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" \
+        ESCUDEIRO_PASTA="$HOME/agentes/aurora" ESCUDEIRO_CONF="$E/escudeiro.conf" \
+        ESCUDEIRO_LOGS="$HOME/Library/Logs/Escudeiro/com.escudeiro.aurora" /bin/bash "$E/ferramentas/$@" ); }
+    SEM_ENVIO=1 rotina bom-dia.sh                       # bom-dia, sem enviar
+    rotina avisar-telegram.sh "teste do Escudeiro"      # tem de chegar no Telegram
+    rotina backup.sh && rotina confere-backup.sh        # se configurou backup
+
+(A função `rotina` roda cada script do mesmo jeito que o Mac roda as rotinas agendadas: da pasta
+instalada, com o mesmo PATH e as mesmas variáveis, e nada mais do seu Terminal.)
+
+Trocou o nome do agente? O `com.escudeiro.aurora` é `com.escudeiro.` + o nome da pasta em
+minúsculas (o instalador mostra o caminho certo em "Cópia instalada").
 
 ### D4. Mac sempre acordado (recomendado)
 Ajustes do Sistema → Bateria (ou Economia de Energia) → impedir que o Mac durma

@@ -52,7 +52,7 @@ export CLAUDE_CODE_ENABLE_CFC=false
 #    (CLAUDE_TOKEN_ARQUIVO no escudeiro.conf, chmod 600) e é lido DEPOIS da
 #    limpeza das variáveis CLAUDE_* lá em cima, senão seria apagado.
 if [ -n "$CLAUDE_TOKEN_ARQUIVO" ]; then
-  _tok=$(grep '^CLAUDE_CODE_OAUTH_TOKEN=' "${CLAUDE_TOKEN_ARQUIVO/#\~/$HOME}" 2>/dev/null | cut -d= -f2- | tr -d '"'"'"' \r\n')
+  _tok=$(grep '^CLAUDE_CODE_OAUTH_TOKEN=' "$CLAUDE_TOKEN_ARQUIVO" 2>/dev/null | cut -d= -f2- | tr -d '"'"'"' \r\n')
   [ -n "$_tok" ] && export CLAUDE_CODE_OAUTH_TOKEN="$_tok"
   unset _tok
 fi

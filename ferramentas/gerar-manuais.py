@@ -121,7 +121,7 @@ def validar_nome(rotulo, valor):
     if len(v) > 40:
         raise SystemExit("%s comprido demais (máximo 40 caracteres)" % rotulo)
     if v.startswith(".") or ".." in v or not all(c.isalnum() or c in " -._'" for c in v):
-        raise SystemExit("%s inválido: %r (use só letras, números, espaço, hífen, ponto e apóstrofo)" % (rotulo, v))
+        raise SystemExit("%s inválido (use só letras, números, espaço, hífen, ponto e apóstrofo; sem começar com ponto)" % rotulo)
     return v
 
 
@@ -145,13 +145,16 @@ def main():
     if a.saida:
         pers = a.personalidade
         if a.personalidade_arquivo:
-            with open(a.personalidade_arquivo, encoding="utf-8") as f:
-                pers = f.read().strip()
+            try:
+                with open(a.personalidade_arquivo, encoding="utf-8") as f:
+                    pers = f.read().strip()
+            except (OSError, UnicodeDecodeError):
+                raise SystemExit("não consegui ler o arquivo indicado em --personalidade-arquivo")
         faltando = [n for n, v in (("--nome", a.nome), ("--dono", a.dono), ("--personalidade", pers)) if not v]
         if faltando:
             raise SystemExit("para batizar com --saida, informe também: " + ", ".join(faltando))
         if not os.path.isdir(destino):
-            raise SystemExit("a pasta %s não existe: copie a pasta modelo/ para lá primeiro" % destino)
+            raise SystemExit("a pasta indicada em --saida não existe: copie a pasta modelo/ para lá primeiro")
         valores = {"NOME_AGENTE": validar_nome("--nome", a.nome), "NOME_DONO": validar_nome("--dono", a.dono),
                    "PERSONALIDADE": pers,
                    "DATA": datetime.date.today().strftime("%d/%m/%Y")}

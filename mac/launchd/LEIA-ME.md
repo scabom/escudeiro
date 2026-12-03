@@ -22,9 +22,15 @@ O instalador fica nesta pasta do pacote. Rode com o caminho completo (troque
     HORA_BOM_DIA=8 MINUTO_BOM_DIA=0 bash ~/Downloads/escudeiro/mac/launchd/instalar-launchd.sh ~/agentes/aurora --ligar bom-dia
 
 Antes, configure o `escudeiro.conf` da pasta do agente (Telegram e, para o
-backup, `BACKUP_DESTINO`). Teste cada script à mão primeiro:
+backup, `BACKUP_DESTINO`). Para testar à mão, depois de instalar, use a CÓPIA instalada (nunca
+os scripts da pasta do agente, que ele pode alterar):
 
-    SEM_ENVIO=1 bash ~/agentes/aurora/ferramentas/bom-dia.sh
+    E="$HOME/Library/Application Support/Escudeiro/com.escudeiro.aurora"
+    rotina() { ( cd "$E" && env -i HOME="$HOME" LANG=pt_BR.UTF-8 SEM_ENVIO="${SEM_ENVIO:-}" \
+        PATH="$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" \
+        ESCUDEIRO_PASTA="$HOME/agentes/aurora" ESCUDEIRO_CONF="$E/escudeiro.conf" \
+        ESCUDEIRO_LOGS="$HOME/Library/Logs/Escudeiro/com.escudeiro.aurora" /bin/bash "$E/ferramentas/$@" ); }
+    SEM_ENVIO=1 rotina bom-dia.sh
 
 O instalador sai com código diferente de 0 se qualquer rotina pedida não foi
 instalada ou ligada.

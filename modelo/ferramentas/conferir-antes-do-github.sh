@@ -47,8 +47,25 @@ echo "🔍 Conferindo TODO o histórico versionado em: $REPO"
 echo
 
 ACHOU=0
+# Toda consulta do git passa por aqui: se UMA falhar (git grep: código 2 ou mais; as
+# outras: qualquer código diferente de 0), a varredura ficou incompleta e o resultado
+# NUNCA pode ser "LIMPO". A marca é um arquivo porque muitas consultas rodam em subshell.
+# O arquivo fica reservado (vazio = nenhuma falha); falha = uma linha nele. Se nem
+# registrar a falha der certo, a consulta derruba o script principal (TERM), que sai
+# dizendo que a varredura ficou incompleta.
+FALHA="$(mktemp -t conferir-falha.XXXXXX)" || { echo "❌ não consegui criar um arquivo temporário"; exit 1; }
+PRINCIPAL=$$
+trap 'rm -f "$FALHA"' EXIT
+trap 'echo "❌ Uma consulta do git falhou e não consegui nem registrar a falha: varredura INCOMPLETA. NÃO ENVIE."; exit 1' TERM
+gitok() {
+  local rc ok=1
+  git "$@"; rc=$?
+  if [ "$1" = grep ]; then [ "$rc" -le 1 ] || ok=0; else [ "$rc" -eq 0 ] || ok=0; fi
+  if [ "$ok" = 0 ]; then echo "$1" >> "$FALHA" 2>/dev/null || kill -TERM "$PRINCIPAL"; fi
+  return 0
+}
 # Todas as versões que o push pode levar (todos os ramos, etiquetas e o stash).
-REVS=$(git rev-list --all 2>/dev/null)
+REVS=$(gitok rev-list --all 2>/dev/null)
 if [ -z "$REVS" ]; then
   echo "❌ o repositório não tem nenhum commit: não há o que conferir."
   exit 1
@@ -69,19 +86,19 @@ busca_historico() {
     while IFS= read -r rev; do
       lote+=("$rev")
       if [ ${#lote[@]} -ge 200 ]; then
-        git grep $opcoes -e "$padrao" "${lote[@]}" -- . "${EXCLUIR[@]}" 2>/dev/null
+        gitok grep $opcoes -e "$padrao" "${lote[@]}" -- . "${EXCLUIR[@]}" 2>/dev/null
         lote=()
       fi
     done <<< "$REVS"
     if [ ${#lote[@]} -gt 0 ]; then
-      git grep $opcoes -e "$padrao" "${lote[@]}" -- . "${EXCLUIR[@]}" 2>/dev/null
+      gitok grep $opcoes -e "$padrao" "${lote[@]}" -- . "${EXCLUIR[@]}" 2>/dev/null
     fi
   } | awk '{ chave = $0; sub(/^[^:]*:/, "", chave); if (!(chave in visto)) { visto[chave] = 1; print } }'
 }
 
 # --- 0. A cópia de trabalho bate com o último commit? -----------------------
 echo "0) Cópia de trabalho igual ao último commit:"
-PENDENTE=$(git status --porcelain --untracked-files=normal 2>/dev/null)
+PENDENTE=$(gitok status --porcelain --untracked-files=normal 2>/dev/null)
 if [ -n "$PENDENTE" ]; then
   echo "$PENDENTE" | head -10 | sed 's/^/   ⚠️  /'
   echo "   → há mudança fora do commit. Faça o commit (ou descarte) e rode de novo:"
@@ -99,8 +116,27 @@ echo "1) Arquivos de dado ou segredo pelo nome (em qualquer commit, mesmo apagad
 # que reclama do que está certo ensina a pessoa a ignorá-lo. Então casa só o que
 # é dado ou segredo DE VERDADE pelo nome.
 # Todos os nomes que já existiram em algum commit (inclusive os apagados).
-SUSPEITOS=$(git log --all --pretty=format: --name-only 2>/dev/null | sort -u | grep -v '^$' \
-  | grep -iE '\.(sql|sqlite|db|xlsx|xls|csv|ofx)$|(^|/)config\.php$|(^|/)\.env|(^|/)(audio\.json|ponte\.env|acesso\.json|access\.json|escudeiro\.conf|nomes-proibidos\.txt)$|(^|/)(working-memory\.md|memoria/|diario/|registros/|logs/)' | grep -vE '(^|/)modelo/' || true)
+# Nomes separados por NUL (-z), sem aspas (core.quotePath=false), classificados em
+# Python ainda separados por NUL: nome com acento, espaço ou até quebra de linha chega
+# INTEIRO à regra (nada de "pedaço" que comece com modelo/). Na tela, caracteres de
+# controle aparecem escapados. Dado ou segredo pelo nome: em QUALQUER pasta (inclusive
+# modelo/). Memória (working-memory, memoria/, diario/, registros/, logs/): só fora do
+# modelo/ da raiz, que é o molde vazio distribuído. git e Python conferidos: falha =
+# varredura incompleta (marca, ou TERM se nem marcar der).
+CLASSIFICA='
+import re, sys
+dado = re.compile(r"\.(sql|sqlite|db|xlsx|xls|csv|ofx)$|(^|/)config\.php$|(^|/)\.env|(^|/)(audio\.json|ponte\.env|acesso\.json|access\.json|escudeiro\.conf|nomes-proibidos\.txt)$", re.I)
+memoria = re.compile(r"(^|/)(working-memory\.md|memoria/|diario/|registros/|logs/)")
+vistos = set()
+for b in sys.stdin.buffer.read().split(b"\0"):
+    if not b or b in vistos: continue
+    vistos.add(b)
+    n = b.decode("utf-8", "backslashreplace")
+    if dado.search(n) or (memoria.search(n) and not n.startswith("modelo/")):
+        print("".join(c if c.isprintable() else repr(c)[1:-1] for c in n))
+'
+SUSPEITOS=$(set -o pipefail; gitok -c core.quotePath=false log --all -m -z --pretty=format: --name-only 2>/dev/null \
+  | python3 -I -c "$CLASSIFICA") || { echo "filtro de nomes" >> "$FALHA" 2>/dev/null || kill -TERM "$PRINCIPAL"; }
 if [ -n "$SUSPEITOS" ]; then
   echo "$SUSPEITOS" | sed 's/^/   ⚠️  /'
   ACHOU=1
@@ -124,20 +160,46 @@ PADROES=(
   'AKIA[0-9A-Z]{16}'                               # chave da AWS
   'ghp_[A-Za-z0-9]{20,}'                           # token do GitHub
   '[0-9]{8,10}:[A-Za-z0-9_-]{30,}'                 # token de bot do Telegram
-  '/Users/[A-Za-z0-9._-]+'                         # caminho com nome de usuário (Mac)
-  '/home/[A-Za-z0-9._-]+'                          # caminho com nome de usuário (Linux)
+  '/Users/[A-Za-z0-9._-]+([^<A-Za-z0-9._-]|$)'     # caminho com nome de usuário (Mac); /Users/x-<nome> dos guias não conta
+  '/home/[A-Za-z0-9._-]+([^<A-Za-z0-9._-]|$)'      # caminho com nome de usuário (Linux); idem
   '[A-Za-z0-9-]+\.ts\.net'                         # endereço de tailnet
   '(^|[^0-9.])(100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])|192\.168|10)\.[0-9]{1,3}\.[0-9]{1,3}'  # IP de rede interna
   '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'  # e-mail
 )
 
 ENCONTRADO=""
+# /Users/Shared é a pasta PÚBLICA do macOS (não é conta de ninguém): sai da linha antes
+# de reaplicar o padrão, e o que sobrar na mesma linha continua sendo conferido.
+# A exceção vale SÓ para o padrão de caminho de conta do Mac e SÓ quando "Shared" é o
+# componente inteiro (seguido de /, espaço, aspas, parêntese ou fim); os outros padrões
+# rodam sobre o texto original.
+PADRAO_USERS='/Users/[A-Za-z0-9._-]+([^<A-Za-z0-9._-]|$)'
+sem_shared() { if [ "$1" = "$PADRAO_USERS" ]; then sed -E "s#/Users/Shared([/[:space:]\"'\`)]|$)#\\1#g"; else cat; fi; }
 for p in "${PADROES[@]}"; do
-  r=$(busca_historico "-I -n -E" "$p" | head -5 || true)
+  r=$(busca_historico "-I -n -E" "$p" | sem_shared "$p" | grep -E "$p" | head -5 || true)
   [ -n "$r" ] && ENCONTRADO="${ENCONTRADO}${r}"$'\n'
-  r=$(git log --all --format='%h (mensagem do commit): %B' 2>/dev/null | grep -E "$p" | head -3 || true)
+  r=$(gitok log --all --format='%h (mensagem do commit): %B' 2>/dev/null | sem_shared "$p" | grep -E "$p" | head -3 || true)
   [ -n "$r" ] && ENCONTRADO="${ENCONTRADO}${r}"$'\n'
 done
+# Os MESMOS padrões nos CAMINHOS de todos os commits (separados por NUL): CPF, e-mail,
+# chave etc. no nome de um arquivo também contam.
+PADROES_TXT=$(printf '%s\n' "${PADROES[@]}")
+r=$(set -o pipefail; gitok -c core.quotePath=false log --all -m -z --pretty=format: --name-only 2>/dev/null \
+  | PADROES_TXT="$PADROES_TXT" PADRAO_USERS="$PADRAO_USERS" python3 -I -c '
+import os, re, sys
+ps = [(x, re.compile(x)) for x in os.environ["PADROES_TXT"].split("\n") if x]
+users = os.environ["PADRAO_USERS"]
+shared = re.compile(r"/Users/Shared(?=[/\s\"\x27`)]|$)")
+vistos = set()
+for b in sys.stdin.buffer.read().split(b"\0"):
+    if not b or b in vistos: continue
+    vistos.add(b)
+    n = b.decode("utf-8", "backslashreplace")
+    # O git dá caminhos relativos à raiz: "/" na frente para "Users/x" na raiz também contar.
+    m = "/" + n
+    if any(p.search(shared.sub("", m) if x == users else m) for x, p in ps): print("(caminho de arquivo): " + "".join(c if c.isprintable() else repr(c)[1:-1] for c in n))
+') || { echo "padrões nos caminhos" >> "$FALHA" 2>/dev/null || kill -TERM "$PRINCIPAL"; }
+[ -n "$r" ] && ENCONTRADO="${ENCONTRADO}${r}"$'\n'
 if [ -n "$ENCONTRADO" ]; then
   printf '%s' "$ENCONTRADO" | sed 's/^/   ⚠️  /' | head -16
   ACHOU=1
@@ -157,8 +219,21 @@ if [ -z "$NOMES_PADRAO" ]; then
   echo "   ⚠️  lista de nomes vazia: crie $LISTA_NOMES (um nome por linha). Sem ela, nome escapa."
   ACHOU=1
 else
-  NOMES=$( { busca_historico "-I -n -E -i -w" "$NOMES_PADRAO" | grep -vE '^[^:]*:[^:]*(composer|package-lock)\.(lock|json):|^[^:]*:[^:]*\.pdf:';
-             git log --all --format='%h (mensagem do commit): %B' 2>/dev/null | grep -iwE "$NOMES_PADRAO"; } | head -8 || true)
+  # Os nomes também nos CAMINHOS de todos os commits (separados por NUL, palavra inteira).
+  NOS_CAMINHOS=$(set -o pipefail; gitok -c core.quotePath=false log --all -m -z --pretty=format: --name-only 2>/dev/null \
+    | NOMES_PADRAO="$NOMES_PADRAO" python3 -I -c '
+import os, re, sys
+p = re.compile(r"(?<![A-Za-z0-9_])(" + os.environ["NOMES_PADRAO"] + r")(?![A-Za-z0-9_])", re.I)
+vistos = set()
+for b in sys.stdin.buffer.read().split(b"\0"):
+    if not b or b in vistos: continue
+    vistos.add(b)
+    n = b.decode("utf-8", "backslashreplace")
+    if p.search(n): print("(caminho de arquivo): " + "".join(c if c.isprintable() else repr(c)[1:-1] for c in n))
+') || { echo "nomes nos caminhos" >> "$FALHA" 2>/dev/null || kill -TERM "$PRINCIPAL"; }
+  NOMES=$( { [ -n "$NOS_CAMINHOS" ] && printf '%s\n' "$NOS_CAMINHOS"
+             busca_historico "-I -n -E -i -w" "$NOMES_PADRAO" | grep -vE '^[^:]*:[^:]*(composer|package-lock)\.(lock|json):|^[^:]*:[^:]*\.pdf:';
+             gitok log --all --format='%h (mensagem do commit): %B' 2>/dev/null | grep -iwE "$NOMES_PADRAO"; } | head -8 || true)
   if [ -n "$NOMES" ]; then
     echo "$NOMES" | sed 's/^/   ⚠️  /'
     ACHOU=1
@@ -175,7 +250,7 @@ echo
 # Dica: antes do primeiro commit, use um autor neutro neste repositório:
 #   git config user.name "<seu usuário público>"; git config user.email "<o e-mail noreply que o GitHub te dá>"
 echo "2c) Quem assina os commits (autor e quem commitou):"
-AUTORES=$(git log --all --format='%an <%ae>%n%cn <%ce>' 2>/dev/null | sort -u)
+AUTORES=$(gitok log --all --format='%an <%ae>%n%cn <%ce>' 2>/dev/null | sort -u)
 if echo "$AUTORES" | grep -qiE "${NOMES_PADRAO:+$NOMES_PADRAO|}@gmail|@hotmail|@outlook|@icloud|@yahoo|MacBook|iMac|Mac-mini|\\.local>"; then
   echo "$AUTORES" | sed 's/^/   ⚠️  /'
   echo "   → isto vive no HISTÓRICO. Trocar exige reescrever os commits."
@@ -189,7 +264,7 @@ echo "3) Senha escrita direto no código (todas as versões) ou nas mensagens do
 PADRAO_SENHA="(password|senha|passwd|secret)[[:space:]]*(=>|=|:)[[:space:]]*['\"][^'\"]{4,}['\"]"
 # Nos arquivos (todas as versões) E nas mensagens dos commits, que também sobem.
 SENHAS=$( { busca_historico "-I -n -E -i" "$PADRAO_SENHA";
-            git log --all --format='%h (mensagem do commit): %B' 2>/dev/null | grep -iE "$PADRAO_SENHA"; } \
+            gitok log --all --format='%h (mensagem do commit): %B' 2>/dev/null | grep -iE "$PADRAO_SENHA"; } \
          | grep -viE "example|exemplo|placeholder|sua_senha|senha_aqui|xxx|\*\*\*" | head -6 || true)
 if [ -n "$SENHAS" ]; then
   echo "$SENHAS" | sed 's/^/   ⚠️  /'
@@ -202,10 +277,14 @@ echo
 # (O histórico inteiro já foi olhado acima: nome, conteúdo e mensagens de todos os
 # commits. Apagar um arquivo hoje não basta: o commit antigo sobe junto no push.)
 
+if [ ! -f "$FALHA" ] || [ ! -r "$FALHA" ] || [ -s "$FALHA" ]; then
+  echo "❌ Alguma consulta do git falhou: a varredura ficou INCOMPLETA. Rode de novo; se repetir, confira o repositório."
+  ACHOU=1
+fi
 echo "-----------------------------------------------------"
 if [ "$ACHOU" -eq 0 ]; then
   echo "✅ LIMPO — pode enviar para o GitHub."
-  echo "   ($(git ls-files | wc -l | tr -d ' ') arquivos versionados, $N_REVS commit(s) conferido(s))"
+  echo "   ($N_REVS commit(s) conferido(s))"
   exit 0
 fi
 echo "🚫 NÃO ENVIE. Achei coisa que não pode subir (acima)."

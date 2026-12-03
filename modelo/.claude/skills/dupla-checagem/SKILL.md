@@ -9,14 +9,13 @@ Um segundo par de olhos, de fora, antes de qualquer coisa deixar esta máquina.
 
 ## Por que isto existe
 
-A lição que gerou esta habilidade: um pacote preparado para o GitHub passou na
-conferência do próprio agente, e a ferramenta dizia "LIMPO". O revisor de fora
-encontrou o primeiro nome do dono em vários lugares, o nome de um profissional
-de saúde dele (dado de saúde, e de terceiro), o nome completo de uma prestadora
-de serviço, e valores bancários exatos.
+Um exemplo (inventado, mas é exatamente o tipo de coisa que acontece): um
+pacote preparado para o GitHub passa na conferência do próprio agente, e a
+ferramenta diz "LIMPO". Um revisor de fora encontra, em comentários e exemplos,
+nomes de pessoas de verdade, números que parecem tirados de um extrato e
+caminhos com o nome da conta do computador.
 
-A varredura do agente procurava o nome DO DONO. Não procurava os números dele,
-nem os nomes das outras pessoas. **Quem revisa o próprio trabalho carrega os
+A varredura do agente procurava só o que ele já sabia que era sensível. **Quem revisa o próprio trabalho carrega os
 próprios pontos cegos junto**: não por descuido, por definição.
 
 ## As sete regras

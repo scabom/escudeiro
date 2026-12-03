@@ -14,12 +14,13 @@ NOME_DONO="{{NOME_DONO}}"
 # ---- Telegram (para os avisos que saem SEM a janela viva: bom-dia, backup, vigias) ----
 # Arquivo com a linha TELEGRAM_BOT_TOKEN=... (Claude Code: o .env do plugin; Codex: o ponte.env).
 TELEGRAM_ENV="$HOME/.claude/channels/telegram/.env"
-# Chat do dono. Vazio = descobrir sozinho: access.json do plugin (allowFrom) ou
-# approved/ do plugin, ou o acesso.json da ponte (TELEGRAM_ACESSO, campo "permitidos").
-TELEGRAM_CHAT_ID=""
-# No Codex, aponte para o acesso.json da ponte:
+# Com a PONTE (Codex): aponte para o acesso.json dela. Ele manda SOZINHO (o chat é o de quem
+# está pareado; arquivo ausente ou estragado = nenhum aviso sai), e o TELEGRAM_CHAT_ID é ignorado.
 # TELEGRAM_ACESSO="/caminho/da/ponte/acesso.json"
 TELEGRAM_ACESSO=""
+# SEM a ponte (Claude Code com o plugin): o chat do dono. Vazio = descobrir sozinho pelo
+# access.json do plugin (allowFrom) ou pelo approved/ do plugin.
+TELEGRAM_CHAT_ID=""
 
 # ---- Backup (ferramentas/backup.sh e confere-backup.sh, usam o rclone) ----
 # Destino no formato do rclone: "<remote>:<pasta>". Crie o remote com "rclone config".
@@ -35,6 +36,8 @@ RCLONE_CACERT=""
 
 # ---- Inicialização (iniciar.sh) ----
 # Arquivo opcional com CLAUDE_CODE_OAUTH_TOKEN=... (gerado por "claude setup-token"), chmod 600.
+# Caminho ABSOLUTO (ou ~/...), FORA da pasta do agente e das pastas do BACKUP_ORIGENS (o instalador e
+# o backup se recusam a seguir se não).
 CLAUDE_TOKEN_ARQUIVO=""
 # Esforço do modelo (low, medium, high). Vazio = o padrão do Claude Code.
 CLAUDE_EFFORT=""

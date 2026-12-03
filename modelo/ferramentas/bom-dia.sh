@@ -37,21 +37,30 @@ PROBLEMAS=""
 # "backup terminado" SEMPRE, inclusive quando todas as cópias falham. Olhar só
 # essa linha produz um "Backup: feito" falso, justo no recado que existe para o
 # dono não ter de adivinhar. Por isso conta também as linhas FALHOU do dia.
+# Lê o RESULTADO da última execução real (gravado pelo backup.sh: "<data hora> OK", "FALHA" ou
+# "EM ANDAMENTO"), e não as linhas do log: uma falha e uma nova tentativa bem-sucedida no mesmo
+# dia não se misturam.
 if [ -n "$BACKUP_DESTINO" ]; then
-  BK=$(grep "backup terminado" "$LOG_BK" 2>/dev/null | grep -v TESTE | tail -1 | awk '{print $1" "$2}')
-  BK_DIA=$(echo "$BK" | awk '{print $1}')
-  BK_FALHAS=$(awk -v d="$BK_DIA" '$1==d && /FALHOU/ && !/TESTE/' "$LOG_BK" 2>/dev/null | wc -l | tr -dc '0-9')
+  ULT=""
+  [ -f "$LOGS/backup-ultima-execucao.txt" ] && [ ! -L "$LOGS/backup-ultima-execucao.txt" ] \
+    && ULT=$(head -c 40 "$LOGS/backup-ultima-execucao.txt" 2>/dev/null | head -n 1)
+  BK_DIA=""; BK_HORA=""; BK_EST=""; BK_OK=""
+  if [[ "$ULT" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})\ ([0-9]{2}:[0-9]{2}):[0-9]{2}\ (OK|FALHA|EM\ ANDAMENTO)$ ]]; then
+    BK_DIA="${BASH_REMATCH[1]}"; BK_HORA="${BASH_REMATCH[2]}"; BK_EST="${BASH_REMATCH[3]}"
+  fi
+  DM="$(echo "$BK_DIA" | cut -c9,10)/$(echo "$BK_DIA" | cut -c6,7)"
   if [ "$BK_DIA" = "$HOJE" ] || [ "$BK_DIA" = "$ONTEM" ]; then
-    if [ "${BK_FALHAS:-0}" -gt 0 ]; then
-      LINHA_BK="Backup: FALHOU em ${BK_FALHAS} parte(s) na última tentativa ($(echo "$BK_DIA" | cut -c9,10)/$(echo "$BK_DIA" | cut -c6,7)). Seus arquivos NÃO subiram."
-    else
-      LINHA_BK="Backup: feito ($(echo "$BK" | awk '{print $2}' | cut -c1-5) de $(echo "$BK_DIA" | cut -c9,10)/$(echo "$BK_DIA" | cut -c6,7))"
-    fi
+    case "$BK_EST" in
+      OK) LINHA_BK="Backup: feito ($BK_HORA de $DM)"; BK_OK=sim ;;
+      FALHA) LINHA_BK="Backup: FALHOU na última tentativa ($DM). Seus arquivos NÃO subiram inteiros." ;;
+      *) LINHA_BK="Backup: a última tentativa ($DM) não terminou (travou ou foi interrompida). Precisa de olho." ;;
+    esac
   else
-    LINHA_BK="Backup: NÃO RODOU, o último foi em ${BK_DIA:-nunca}. Precisa de olho."
+    if [ -n "$BK_DIA" ]; then QUANDO="em $DM/$(echo "$BK_DIA" | cut -c1-4)"; else QUANDO="nunca"; fi
+    LINHA_BK="Backup: NÃO RODOU, a última tentativa registrada foi $QUANDO. Precisa de olho."
   fi
 else
-  LINHA_BK="Backup: ainda não configurado (BACKUP_DESTINO no escudeiro.conf)."
+  LINHA_BK="Backup: ainda não configurado (destino do backup na configuração local)."
 fi
 
 # ---------- 2. rotinas atrasadas ----------
@@ -117,7 +126,8 @@ AVULSOS=""
 # tranquilidade é exatamente o que este recado existe para acabar.
 SAUDACAO="Bom dia${NOME_DONO:+, $NOME_DONO}! ☀️ Estado da casa em $(date '+%d/%m'):"
 TUDO_BEM=sim
-case "$LINHA_BK" in *"NÃO RODOU"*|*"FALHOU"*) TUDO_BEM=nao ;; esac
+# Backup configurado: só está "em ordem" com o resultado OK de hoje ou de ontem (BK_OK, acima).
+[ -n "$BACKUP_DESTINO" ] && [ "${BK_OK:-}" != "sim" ] && TUDO_BEM=nao
 [ -z "$PROBLEMAS" ] || TUDO_BEM=nao
 if [ -n "$PROBLEMAS" ]; then
   FECHO="ATENÇÃO agora: ${PROBLEMAS%%; }.
@@ -146,7 +156,7 @@ fi
 # Cortar com `cut -c` não serve: no Mac ele conta BYTES. Em vez de cortar, divide
 # em várias mensagens por linha (até 3500 unidades cada); se alguma parte falhar,
 # manda um aviso curto, para a falha nunca ser silenciosa.
-PARTES_DIR=$(mktemp -d)
+PARTES_DIR=$(mktemp -d) || { registrar "BOM-DIA NAO ENTREGUE: não consegui criar a pasta temporária"; exit 1; }
 printf '%s' "$TEXTO" | /usr/bin/python3 -I -c '
 import sys
 dir_ = sys.argv[1]
@@ -166,8 +176,19 @@ if atual.strip(): partes.append(atual)
 for i, p in enumerate(partes):
     open("%s/%02d" % (dir_, i), "w", encoding="utf-8").write(p)
 ' "$PARTES_DIR"
+PREPARO=$?
 N_PARTES=$(ls "$PARTES_DIR" | wc -l | tr -dc '0-9')
+# Preparação que falhou (ex.: disco cheio no meio) = nada é enviado: partes podem estar incompletas.
+if [ "$PREPARO" != "0" ]; then
+  # Nada é enviado (nem as partes, nem os avulsos): só o aviso curto, e a rotina sai com erro.
+  rm -rf "$PARTES_DIR"
+  registrar "BOM-DIA NAO ENTREGUE: falhou ao preparar a mensagem (código $PREPARO); nada enviado"
+  avisar_telegram "⚠️ Bom dia! Não consegui preparar o estado da casa de hoje. Me chama que eu olho." >/dev/null 2>&1
+  exit 1
+fi
 FALHAS=0
+# Nenhuma parte produzida = a mensagem principal não sai: é falha, nunca "entregue".
+[ "${N_PARTES:-0}" -gt 0 ] || { FALHAS=1; N_PARTES=0; registrar "BOM-DIA: a mensagem não foi preparada (nenhuma parte)"; }
 for f in "$PARTES_DIR"/*; do
   [ -f "$f" ] || continue
   if ! ERRO=$(avisar_telegram "$(cat "$f")" 2>&1); then

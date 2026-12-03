@@ -42,6 +42,9 @@ ROTINAS=("$@")
 
 BASE=$(basename "$PASTA" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9\n' '-')
 ROTULO="${ROTULO:-com.escudeiro.$BASE}"
+# Sempre em minúsculas: o disco do Mac não diferencia maiúsculas, e "PROJETO" e "projeto" seriam
+# a mesma instalação.
+ROTULO=$(printf '%s' "$ROTULO" | LC_ALL=C tr 'A-Z' 'a-z')
 case "$ROTULO" in ''|.*|*[!A-Za-z0-9._-]*) echo "❌ rótulo inválido: $ROTULO (só letras, números, ponto e hífen)"; exit 1 ;; esac
 
 if [ -n "${ESCUDEIRO_TESTE_EM:-}" ]; then
@@ -60,7 +63,7 @@ fi
 GERADOS_ARQ=$(mktemp -t escudeiro-plists) || exit 1
 trap 'rm -f "$GERADOS_ARQ"' EXIT
 /usr/bin/python3 -I - "$PACOTE" "$PASTA" "$INSTALADO" "$LOGS_ROTINAS" "$DESTINO" "$ROTULO" "$LIGAR" "${ROTINAS[@]}" > "$GERADOS_ARQ" <<'PY'
-import os, plistlib, re, shutil, sys
+import os, plistlib, re, shlex, shutil, stat, sys, tempfile, unicodedata
 
 pacote, pasta, instalado, logs, destino, rotulo, ligar = sys.argv[1:8]
 rotinas = sys.argv[8:]
@@ -70,7 +73,7 @@ origem = os.path.join(pacote, "modelo", "ferramentas")
 COPIAR = ["comum.sh", "rotina-vigiada.sh", "bom-dia.sh", "backup.sh", "confere-backup.sh",
           "lembretes.sh", "vigia-atrasos.py", "avisar-telegram.sh"]
 CHAVES = ["NOME_AGENTE", "NOME_DONO", "TELEGRAM_ENV", "TELEGRAM_CHAT_ID", "TELEGRAM_ACESSO",
-          "BACKUP_DESTINO", "BACKUP_ORIGENS", "RCLONE", "RCLONE_CACERT"]
+          "BACKUP_DESTINO", "BACKUP_ORIGENS", "RCLONE", "RCLONE_CACERT", "CLAUDE_TOKEN_ARQUIVO"]
 PATH = "%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" % home
 
 
@@ -85,6 +88,24 @@ def _sob(a, b):
 
 def dentro(caminho, de):
     return _sob(os.path.realpath(caminho), os.path.realpath(de))
+
+
+def contem_por_identidade(de_fora, pasta_agente):
+    """Verdadeiro se de_fora é a própria pasta do agente ou uma pasta ACIMA dela, comparando a
+    identidade no disco (o Mac pode não diferenciar maiúsculas na grafia). Na dúvida, verdadeiro."""
+    if not os.path.exists(de_fora):
+        return False
+    q = os.path.realpath(pasta_agente)
+    try:
+        while True:
+            if os.path.samefile(q, de_fora):
+                return True
+            cima = os.path.dirname(q)
+            if cima == q:
+                return False
+            q = cima
+    except OSError:
+        return True
 
 
 def elos(caminho, limite=40):
@@ -121,7 +142,7 @@ def mexivel_pelo_agente(caminho, pasta_agente):
     final caem dentro da pasta do agente. Na dúvida (laço de links), recusa."""
     bases = {os.path.normpath(pasta_agente), os.path.realpath(pasta_agente)}
     try:
-        lugares = elos(os.path.normpath(caminho))
+        lugares = elos(caminho)   # o valor ORIGINAL: elos resolve links e ".." na ordem do sistema
     except (OSError, ValueError):
         return True
     lugares.append(os.path.realpath(caminho))
@@ -179,6 +200,13 @@ def ler_conf(arq):
 
 
 conf = ler_conf(os.path.join(pasta, "escudeiro.conf"))
+# Marcador de modelo ({{...}}) = vazio, ANTES de decidir qualquer coisa.
+for k, v in list(conf.items()):
+    if "{{" in v:
+        conf[k] = ""
+# Com a ponte (TELEGRAM_ACESSO de verdade), o TELEGRAM_CHAT_ID é ignorado: sai antes da conferência.
+if conf.get("TELEGRAM_ACESSO"):
+    conf.pop("TELEGRAM_CHAT_ID", None)
 for k, v in list(conf.items()):
     if '"' in v or any(ord(c) < 32 for c in v):
         erro("escudeiro.conf: %s tem aspas ou caractere de controle" % k)
@@ -189,7 +217,7 @@ for k, v in list(conf.items()):
 # Só caminho ABSOLUTO: um relativo seria conferido a partir desta pasta e usado, depois, a
 # partir da pasta de trabalho da rotina (outro lugar). O caminho conferido é exatamente o
 # que vai gravado na cópia instalada.
-CAMINHOS = ("TELEGRAM_ENV", "TELEGRAM_ACESSO", "RCLONE", "RCLONE_CACERT")
+CAMINHOS = ("TELEGRAM_ENV", "TELEGRAM_ACESSO", "RCLONE", "RCLONE_CACERT", "CLAUDE_TOKEN_ARQUIVO")
 
 
 def caminho_seguro(k, v):
@@ -202,9 +230,22 @@ def caminho_seguro(k, v):
     return v
 
 
+conf_original = dict(conf)   # valores como escritos (só com ~ e $HOME expandidos), antes de normalizar
 for k in CAMINHOS:
     if conf.get(k):
         conf[k] = caminho_seguro(k, conf[k])
+# Os segredos vão para a cópia instalada pelo caminho FÍSICO resolvido a partir do valor ORIGINAL
+# (os.path.realpath segue cada link antes de aplicar o ".." seguinte, como o sistema ao abrir):
+# é exatamente o arquivo que o iniciar.sh e as rotinas abrem.
+SEGREDOS = ("TELEGRAM_ENV", "TELEGRAM_ACESSO", "CLAUDE_TOKEN_ARQUIVO")
+for k in SEGREDOS:
+    if conf.get(k):
+        conf[k] = os.path.realpath(conf_original[k])
+        # O caminho GRAVADO (o físico) também tem de estar fora do alcance do agente, com ou sem
+        # backup: um link seguido de ".." pode levar a outro lugar que o caminho normalizado.
+        if mexivel_pelo_agente(conf[k], pasta):
+            erro("escudeiro.conf: %s, resolvido, aponta para DENTRO da pasta do agente (%s). Mova para fora e rode de novo."
+                 % (k, conf[k]))
 if conf.get("TELEGRAM_CHAT_ID") and not re.fullmatch(r"-?\d+", conf["TELEGRAM_CHAT_ID"]):
     erro("escudeiro.conf: TELEGRAM_CHAT_ID tem de ser só números")
 # Destino do backup: só remote com nome ("meu-drive:pasta"). Nada de remote montado na hora
@@ -222,9 +263,198 @@ if conf.get("RCLONE"):
     # Vale também para o rclone achado sozinho no PATH (que pode ter pasta relativa).
     conf["RCLONE"] = caminho_seguro("RCLONE", conf["RCLONE"])
 
+# Segredos (token do bot, lista de acesso, token do Claude) NUNCA dentro de uma pasta do backup:
+# o rclone mandaria o arquivo para a nuvem se o nome escapasse dos filtros. Mesma checagem que
+# protege a pasta do agente (lugar escrito, pastas do meio, cada link e o destino final).
+# Sem TELEGRAM_ENV, as rotinas usariam o .env padrão do canal: ele é conferido como o explícito,
+# entra na lista de segredos (abaixo) e é gravado na cópia instalada pelo caminho físico.
+if not conf.get("TELEGRAM_ENV"):
+    env_padrao = os.path.join(home, ".claude", "channels", "telegram", ".env")
+    if mexivel_pelo_agente(env_padrao, pasta):
+        erro("o token padrão do Telegram (%s) aponta para DENTRO da pasta do agente. Corrija e rode de novo." % env_padrao)
+    conf_original["TELEGRAM_ENV"] = env_padrao
+    conf["TELEGRAM_ENV"] = os.path.realpath(env_padrao)
+
+if dest:
+    origens_bk = [pasta]
+    origens_fisicas = []
+    for item in conf.get("BACKUP_ORIGENS", "").split(":"):
+        if not item:
+            continue
+        o = item.rsplit("=", 1)[0] if "=" in item else item
+        if o == "~" or o.startswith("~/"):
+            o = home + o[1:]
+        # Origem relativa seria lida a partir de pastas diferentes (aqui, na conferência e no rclone).
+        if not os.path.isabs(o):
+            erro("escudeiro.conf: BACKUP_ORIGENS tem uma pasta que não é caminho absoluto (%s). "
+                 "Use o caminho completo (pode começar com $HOME ou ~/)." % o)
+        # Uma origem extra cujo caminho (pastas do meio, links) o agente possa trocar seria
+        # redirecionada para qualquer pasta legível pela conta: recusa.
+        if mexivel_pelo_agente(o, pasta):
+            erro("escudeiro.conf: a pasta %s do BACKUP_ORIGENS fica ao alcance do agente (ou passa por ele). "
+                 "Tire-a do backup e rode de novo." % o)
+        origens_bk.append(o)
+        # A rotina usa o caminho FÍSICO validado (não o escrito), com o mesmo nome no destino.
+        fis = os.path.realpath(o)
+        # O caminho escrito tem de abrir uma PASTA, e a MESMA que o caminho físico gravado.
+        try:
+            mesma = os.path.isdir(o) and os.path.samefile(o, fis)
+        except OSError:
+            mesma = False
+        if not mesma:
+            erro("escudeiro.conf: a pasta %s do BACKUP_ORIGENS não existe, não é pasta ou não leva à mesma "
+                 "pasta pelo caminho real. Corrija e rode de novo." % o)
+        if ":" in fis or "=" in fis:
+            erro("escudeiro.conf: a pasta %s do BACKUP_ORIGENS tem ':' ou '=' no caminho; não dá para usá-la." % o)
+        if "=" in item:
+            apelido = item.rsplit("=", 1)[1]
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", apelido) or apelido.startswith("."):
+                erro("escudeiro.conf: o apelido %s (BACKUP_ORIGENS) só pode ter letras, números, ponto e hífen." % apelido)
+            origens_fisicas.append("%s=%s" % (fis, apelido))
+        elif os.path.basename(fis) == os.path.basename(o.rstrip(os.sep)):
+            # Sem apelido e com o mesmo nome final: fica como antes (mesma pasta no destino).
+            origens_fisicas.append(fis)
+        else:
+            # O caminho real tem outro nome final (passa por atalho): para manter a pasta do destino,
+            # o nome escrito vira apelido, e ele precisa ser simples.
+            apelido = os.path.basename(o.rstrip(os.sep))
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", apelido) or apelido.startswith("."):
+                erro("escudeiro.conf: a pasta %s passa por um atalho; dê a ela um apelido simples no "
+                     "BACKUP_ORIGENS (caminho=apelido) e rode de novo." % o)
+            origens_fisicas.append("%s=%s" % (fis, apelido))
+    # Os segredos configurados e a pasta de pareamento do plugin do Telegram (access.json e
+    # approved/, onde os nomes dos arquivos são IDs de chat).
+    protegidos = [(k, conf_original[k]) for k in SEGREDOS if conf_original.get(k)]
+    protegidos.append(("pareamento do Telegram", os.path.join(home, ".claude", "channels", "telegram")))
+    # A configuração do rclone (credenciais do destino). O instalador NÃO executa o rclone (o
+    # caminho dele vem de uma configuração que o agente edita): protege a pasta padrão inteira; o
+    # arquivo efetivo é conferido de novo pelo backup, a cada execução, com o rclone já validado.
+    protegidos.append(("configuração do rclone", os.path.join(home, ".config", "rclone")))
+    for nome, s_orig in protegidos:
+        lugares = {os.path.normpath(s_orig), os.path.realpath(s_orig)}
+        for o in origens_bk:
+            bases = {os.path.normpath(o), os.path.realpath(o)}
+            # Nos dois sentidos: segredo dentro da origem OU origem dentro do segredo (ex.: approved/).
+            if mexivel_pelo_agente(s_orig, o) or any(_sob(l.lower(), b.lower()) or _sob(b.lower(), l.lower())
+                                                     for l in lugares for b in bases):
+                erro("escudeiro.conf: %s fica DENTRO de uma pasta do backup (%s). Tire essa pasta do backup "
+                     "(ou mova o arquivo para fora dela) e rode de novo." % (nome, o))
+
+if dest:
+    # Nomes finais no destino únicos (sem diferenciar maiúsculas, como o backup), incluindo a pasta
+    # do agente: um conflito faria o backup abortar inteiro na primeira execução.
+    nomes = [os.path.basename(pasta.rstrip(os.sep))]
+    for item in origens_fisicas:
+        nomes.append(item.rsplit("=", 1)[1] if "=" in item else os.path.basename(item.rstrip(os.sep)))
+    vistos = set()
+    for n in nomes:
+        # Forma NFC + casefold (comparação Unicode sem caixa): a MESMA chave da função minusculo do
+        # backup.sh (também no Python da Apple), então os dois concordam em qualquer letra e grafia.
+        n_min = unicodedata.normalize("NFC", n).casefold()
+        if n_min in vistos:
+            erro("escudeiro.conf: duas pastas do backup iriam para o mesmo nome no destino (%s). Dê apelidos "
+                 "diferentes no BACKUP_ORIGENS (caminho=apelido) e rode de novo." % n)
+        vistos.add(n_min)
+    conf["BACKUP_ORIGENS"] = ":".join(origens_fisicas)
+    # Backup ligado exige um rclone achado e validado AGORA: a rotina instalada não procura outro.
+    if not conf.get("RCLONE"):
+        erro("BACKUP_DESTINO configurado, mas não achei o rclone. Instale-o (ou indique RCLONE) e rode de novo.")
+    # O executável é gravado pelo caminho FÍSICO resolvido a partir do valor ORIGINAL (o que o
+    # sistema abriria), e esse arquivo tem de ser regular, executável e fora do alcance do agente.
+    rc_orig = conf_original.get("RCLONE") or conf["RCLONE"]
+    rc_fis = os.path.realpath(rc_orig)
+    if not (os.path.isfile(rc_orig) and os.path.isfile(rc_fis) and os.path.samefile(rc_orig, rc_fis)
+            and os.access(rc_fis, os.X_OK)):
+        erro("RCLONE (%s) não é um arquivo executável. Corrija e rode de novo." % rc_orig)
+    if mexivel_pelo_agente(rc_orig, pasta) or mexivel_pelo_agente(rc_fis, pasta):
+        erro("RCLONE (%s) fica ao alcance do agente. Corrija e rode de novo." % rc_orig)
+    conf["RCLONE"] = rc_fis
+
+# O pareamento automático do plugin (access.json e approved/) decide o destinatário dos avisos
+# quando não há TELEGRAM_ACESSO nem TELEGRAM_CHAT_ID: ele não pode estar ao alcance do agente,
+# com ou sem backup (cada pasta do meio e cada link conferidos).
+canal = os.path.join(home, ".claude", "channels", "telegram")
+for c in (canal, os.path.join(canal, "access.json"), os.path.join(canal, "approved")):
+    if mexivel_pelo_agente(c, pasta):   # existindo ou não: confere cada pasta do meio
+        erro("o pareamento do Telegram (%s) aponta para DENTRO da pasta do agente. Corrija e rode de novo." % c)
+
+
+# Os valores FINAIS (já resolvidos) são conferidos ANTES da prévia e antes de tocar na instalação
+# existente: aspa, barra invertida ou caractere de controle mudariam a leitura da cópia instalada
+# (que é lida LITERALMENTE pelas rotinas, sem expandir $HOME nem ~).
+for k in CHAVES:
+    v = conf.get(k) or ""
+    if '"' in v or "\\" in v or any(ord(c) < 32 or ord(c) == 127 for c in v):
+        erro("escudeiro.conf: %s, depois de resolvido, tem aspa, barra invertida ou caractere de controle. "
+             "Use um caminho/valor sem esses caracteres." % k)
+
+# As pastas do PATH das rotinas (o do plist e o que a rotina-vigiada.sh exporta) não podem estar ao
+# alcance do agente: um programa posto ali rodaria fora da cerca.
+for d in ([os.path.join(home, ".bun", "bin")] + PATH.split(":")):
+    if mexivel_pelo_agente(d, pasta):
+        erro("a pasta %s, do PATH das rotinas, fica ao alcance do agente. Corrija e rode de novo." % d)
+
+# A pasta dos plists (o que o launchd executa) NÃO pode estar ao alcance do agente: nem dentro da pasta do agente, nem ao alcance
+# dele por pasta do meio ou atalho, nem contendo a pasta do agente.
+if (dentro(destino, pasta) or dentro(pasta, destino) or contem_por_identidade(destino, pasta)
+        or mexivel_pelo_agente(destino, pasta)):
+    erro("a pasta dos LaunchAgents (%s) fica ao alcance do agente. Corrija e rode de novo." % destino)
+
+ROTINAS_CONHECIDAS = ("bom-dia", "backup", "confere-backup", "vigia-atrasos")
+# Rótulo já usado por OUTRO agente? ("pasta teste" e "pasta-teste" dão o mesmo rótulo padrão.)
+# Os plists existentes com esse rótulo dizem de qual pasta eles são; outra pasta → recusa.
+if os.path.isdir(destino):
+    for nome_p in sorted(os.listdir(destino)):
+        # Rótulo EXATO (sem diferenciar maiúsculas): <rótulo>.<rotina>.plist, com <rotina> conhecida.
+        # Nome comparado SEM diferenciar maiúsculas (".PLIST", ".BOM-DIA" no disco do Mac são o mesmo
+        # arquivo); o nome real fica para abrir.
+        if not nome_p.casefold().endswith(".plist"):
+            continue
+        base_p = nome_p[:-len(".plist")]
+        r_canon = next((r for r in ROTINAS_CONHECIDAS if base_p.casefold().endswith("." + r)), None)
+        lab = base_p[:-len(r_canon) - 1] if r_canon else None
+        if lab is not None and lab.casefold() == rotulo.casefold():
+            try:
+                # Sem seguir atalho e só arquivo comum (um atalho para um FIFO travaria a leitura).
+                fd_p = os.open(os.path.join(destino, nome_p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd_p, "rb") as f:
+                    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                        raise ValueError("não é arquivo comum")
+                    dados_p = plistlib.load(f)
+                dono = dados_p.get("EnvironmentVariables", {}).get("ESCUDEIRO_PASTA")
+                label_antigo = dados_p.get("Label")
+            except Exception:
+                dono, label_antigo = None, None
+            # Mesma pasta = mesma IDENTIDADE no disco (o Mac não diferencia caixa no caminho).
+            try:
+                mesma = bool(dono) and os.path.samefile(dono, pasta)
+            except OSError:
+                mesma = False
+            if not mesma:
+                erro("o rótulo %s já é usado por outra pasta (%s). Escolha outro com ROTULO=... e rode de novo."
+                     % (rotulo, dono or "não identificada"))
+            # Instalação antiga com rótulo em maiúsculas (versões antes da 1.1): o serviço carregado
+            # tem outro Label. Para não ficarem duas rotinas agendadas, pede para desligar a antiga antes.
+            # O nome do arquivo e o Label têm de ser EXATAMENTE os canônicos (os que esta instalação
+            # grava); qualquer outra grafia é instalação antiga → pede para remover antes.
+            canonico = "%s.%s" % (rotulo, r_canon)
+            if label_antigo != canonico or nome_p != canonico + ".plist":
+                label_antigo = label_antigo or canonico
+                # O plist só é apagado quando a consulta diz EXPLICITAMENTE que o serviço não existe
+                # ("Could not find service"); erro de consulta preserva o arquivo e mostra o motivo.
+                alvo_q = shlex.quote("gui/$UID/" + label_antigo).replace("$UID", "'\"$(id -u)\"'")
+                erro("existe uma rotina antiga com o rótulo %s. Desligue-a antes e rode de novo:\n"
+                     "   launchctl bootout %s 2>/dev/null; s=$(launchctl print %s 2>&1); "
+                     "if [ $? -ne 0 ] && printf '%%s' \"$s\" | grep -qi 'could not find service'; "
+                     "then rm -f -- %s; else echo \"a rotina ainda está carregada ou a consulta falhou: $s\"; fi"
+                     % (label_antigo, alvo_q, alvo_q, shlex.quote(os.path.join(destino, nome_p))))
+
 # --- 2. onde instalar ---
-if dentro(instalado, pasta) or dentro(pasta, instalado) or dentro(logs, pasta):
-    erro("a cópia instalada e os logs precisam ficar FORA da pasta do agente")
+if (dentro(instalado, pasta) or dentro(pasta, instalado) or dentro(logs, pasta)
+        or contem_por_identidade(instalado, pasta) or contem_por_identidade(logs, pasta)
+        or mexivel_pelo_agente(instalado, pasta) or mexivel_pelo_agente(logs, pasta)):
+    # Todos os elos (pastas do meio, links) da cópia instalada e dos logs: o plist aponta para lá.
+    erro("a cópia instalada e os logs precisam ficar FORA do alcance da pasta do agente")
 modelos = {
     "bom-dia":        ("bom-dia.sh", "/bin/bash", {"Hour": hora("HORA_BOM_DIA", 7, 23), "Minute": hora("MINUTO_BOM_DIA", 10, 59)}),
     "backup":         ("backup.sh", "/bin/bash", {"Hour": hora("HORA_BACKUP", 22, 23), "Minute": hora("MINUTO_BACKUP", 0, 59)}),
@@ -263,8 +493,20 @@ if not ligar:
 
 # --- 3. copiar, e tirar a permissão de escrita ---
 def destravar(p):
+    # Só mexe em pastas e arquivos comuns da própria cópia instalada; atalho no meio → recusa
+    # (chmod seguiria o atalho e mudaria a permissão de algo de fora).
+    if os.path.islink(p):
+        erro("%s é um atalho. Apague-o e rode de novo." % p)
     if os.path.isdir(p):
-        for raiz, _dirs, arqs in os.walk(p):
+        # 1º confere a árvore INTEIRA (atalho ou arquivo com mais de um nome → recusa), só depois mexe.
+        for raiz, dirs, arqs in os.walk(p):
+            for n in dirs + arqs:
+                c = os.path.join(raiz, n)
+                if os.path.islink(c):
+                    erro("%s é um atalho dentro da cópia instalada. Apague-o e rode de novo." % c)
+                if n in arqs and os.stat(c, follow_symlinks=False).st_nlink != 1:
+                    erro("%s tem mais de um nome (vínculo físico). Apague-o e rode de novo." % c)
+        for raiz, dirs, arqs in os.walk(p):
             os.chmod(raiz, 0o700)
             for a in arqs:
                 os.chmod(os.path.join(raiz, a), 0o600)
@@ -272,17 +514,29 @@ def destravar(p):
 
 for p in (os.path.dirname(instalado), logs, destino):
     os.makedirs(p, exist_ok=True)
+# Dentro da cópia instalada nada pode ser atalho (a pasta ferramentas, os scripts, a configuração)
+# nem os plists: o launchd executaria o que estiver do outro lado do atalho.
+for alvo in [instalado, ferr, conf_inst] + [os.path.join(ferr, n) for n in COPIAR] + \
+        [os.path.join(destino, "%s.%s.plist" % (rotulo, r)) for r in rotinas]:
+    if os.path.islink(alvo) or mexivel_pelo_agente(alvo, pasta):
+        erro("%s é um atalho ou fica ao alcance do agente. Apague-o e rode de novo." % alvo)
+    # Arquivo com mais de um nome (hard link): mudar permissão ou gravar nele mexeria no outro nome.
+    if os.path.isfile(alvo) and os.stat(alvo, follow_symlinks=False).st_nlink != 1:
+        erro("%s tem mais de um nome (vínculo físico). Apague-o e rode de novo." % alvo)
 destravar(instalado)
 os.makedirs(ferr, exist_ok=True)
 for nome in COPIAR:
     shutil.copyfile(os.path.join(origem, nome), os.path.join(ferr, nome))
     os.chmod(os.path.join(ferr, nome), 0o500)
-with open(conf_inst, "w", encoding="utf-8") as f:
+# Temporário EXCLUSIVO desta execução (mkstemp), na mesma pasta, trocado de uma vez com os.replace.
+fd_tmp, conf_tmp = tempfile.mkstemp(prefix=".conf.", dir=instalado)
+with os.fdopen(fd_tmp, "w", encoding="utf-8") as f:
     f.write("# Cópia conferida do escudeiro.conf, feita pelo instalar-launchd.sh. NÃO edite aqui:\n"
             "# edite o escudeiro.conf da pasta do agente e rode o instalador de novo.\n")
     for k in CHAVES:
         if conf.get(k):
             f.write('%s="%s"\n' % (k, conf[k]))
+os.replace(conf_tmp, conf_inst)   # arquivo NOVO no lugar (nunca grava por cima de outro nome)
 os.chmod(conf_inst, 0o400)
 os.chmod(ferr, 0o500)
 os.chmod(instalado, 0o500)
@@ -313,8 +567,10 @@ for r in rotinas:
     else:
         d["StartInterval"] = 1800
     saida = os.path.join(destino, "%s.%s.plist" % (rotulo, r))
-    with open(saida, "wb") as f:
+    fd_tmp, saida_tmp = tempfile.mkstemp(prefix=".%s." % r, dir=destino)
+    with os.fdopen(fd_tmp, "wb") as f:
         plistlib.dump(d, f)
+    os.replace(saida_tmp, saida)   # arquivo NOVO no lugar
     print(saida)
 PY
 [ $? -eq 0 ] || { echo "❌ nada foi ligado (veja a mensagem acima)."; exit 1; }

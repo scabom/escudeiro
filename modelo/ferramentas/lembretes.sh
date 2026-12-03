@@ -58,6 +58,33 @@ UD_ATUAL=$((10#$(ultimo_dia "$MES_ATUAL")))
 UD_ANTERIOR=$((10#$(ultimo_dia "$MES_ANTERIOR")))
 
 [ -f "$ARQ" ] || exit 0
+# O arquivo é da pasta do agente, mas a rotina roda FORA da cerca: um atalho no lugar dele faria a
+# rotina ler (e mandar pelo Telegram) um arquivo de fora. Abre SEM seguir atalho (O_NOFOLLOW),
+# confere que é arquivo comum e lê pelo próprio descritor aberto (até 1 MB).
+CONTEUDO=$(/usr/bin/python3 -I -c '
+import os, stat, sys
+LIMITE = 1 << 20
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+st = os.fstat(fd)
+# Arquivo comum e com UM nome só (um vínculo extra, "hard link", poderia apontar para um
+# arquivo de fora da pasta do agente).
+if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+    sys.exit(1)
+dados = b""
+while len(dados) <= LIMITE:
+    pedaco = os.read(fd, 65536)
+    if not pedaco:
+        break
+    dados += pedaco
+if len(dados) > LIMITE:
+    sys.exit(3)
+sys.stdout.write(dados.decode("utf-8", "replace"))
+' "$ARQ" 2>/dev/null; printf "x%s" "$?")
+LEU=${CONTEUDO##*x}; CONTEUDO="${CONTEUDO%x*}"
+# Grande demais (mais de 1 MB): não interpreta nada pela metade; avisa numa linha só.
+[ "$LEU" = "3" ] && { printf 'ATENÇÃO — o arquivo de lembretes passou de 1 MB e não foi lido; peça para enxugar\n'; exit 0; }
+[ "$LEU" = "0" ] || exit 0
+[ -n "$CONTEUDO" ] || exit 0
 
 while IFS= read -r linha || [ -n "$linha" ]; do
   case "$linha" in ''|'#'*) continue ;; esac
@@ -125,7 +152,10 @@ while IFS= read -r linha || [ -n "$linha" ]; do
     ACADA:*)
       n=$(printf '%s' "$data" | cut -d: -f2)
       inicio=$(printf '%s' "$data" | cut -d: -f3)
-      case "$n" in ''|*[!0-9]*|0) continue ;; esac
+      case "$n" in ''|*[!0-9]*) continue ;; esac
+      [ ${#n} -le 4 ] || continue          # no máximo 9999 dias
+      n=$((10#$n))                          # decimal ("08" não vira octal)
+      [ "$n" -gt 0 ] || continue
       ini_s=$(meia_noite "$inicio") || continue
       [ -n "$ini_s" ] || continue
       texto_inteiro=$(printf '%s' "$linha" | cut -d'|' -f3- | sed 's/^ *//')
@@ -166,4 +196,4 @@ while IFS= read -r linha || [ -n "$linha" ]; do
         "$faltam" "$(date -j -f "%Y-%m-%d" "$data" "+%d/%m" 2>/dev/null)" "$texto"
     fi
   fi
-done < "$ARQ"
+done <<< "${CONTEUDO%$'\n'}"

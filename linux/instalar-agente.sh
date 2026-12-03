@@ -21,9 +21,9 @@ set -euo pipefail
 erro() { echo "❌ $*" >&2; exit 1; }
 ok() { echo "✅ $*"; }
 
-[ "$(id -u)" = 0 ] || erro "rode com sudo: sudo bash $0 $*"
+[ "$(id -u)" = 0 ] || erro "rode com sudo: sudo bash linux/instalar-agente.sh <ação> <nome> [opções] (veja o guia)"
 ACAO="${1:-}"; NOME="${2:-}"
-[[ "$ACAO" =~ ^(preparar|ligar)$ ]] || erro "uso: sudo bash $0 preparar <nome> --agente <Nome> --dono <Nome> | ligar <nome>"
+[[ "$ACAO" =~ ^(preparar|ligar)$ ]] || erro "uso: sudo bash linux/instalar-agente.sh preparar <nome> --agente <Nome> --dono <Nome> | ligar <nome>"
 [[ "$NOME" =~ ^[a-z][a-z0-9]{1,15}$ ]] || erro "nome inválido: de 2 a 16 letras minúsculas e números, começando por letra, sem acento e sem espaço"
 # Um instalador por agente de cada vez: preparar e ligar do mesmo agente nunca
 # rodam juntos (um apagaria o backup ou o temporário do outro). A trava vale até
@@ -56,7 +56,7 @@ while [ $# -gt 0 ]; do
     --agente) AG_NOME="${2:-}"; shift 2 ;;
     --dono) DONO="${2:-}"; shift 2 ;;
     --personalidade) PERS="${2:-}"; shift 2 ;;
-    *) erro "opção desconhecida: $1" ;;
+    *) erro "há uma opção que eu não conheço (confira o comando no guia; nome com espaço vai entre aspas)" ;;
   esac
 done
 PACOTE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -96,11 +96,133 @@ versao_ok() {   # versao_ok <arquivo VERSAO>: a linha inteira tem de ser X.Y.Z
 # Conta dedicada: só os grupos permitidos (o próprio e, para a ponte, o do agente).
 # Qualquer outro (docker, lxd, adm, disk...) pode dar poder por outro caminho.
 grupos_extras() {
-  local conta="$1" g p ok; shift
-  for g in $(id -Gn "$conta" 2>/dev/null); do
+  local conta="$1" g p ok gs; shift
+  gs="$(id -Gn "$conta" 2>/dev/null)" && [ -n "$gs" ] || { echo "(não deu para consultar os grupos de $conta)"; return 0; }
+  for g in $gs; do
     ok=0; for p in "$conta" "$@"; do [ "$g" = "$p" ] && ok=1; done
     [ "$ok" = 1 ] || echo "$g"
   done
+}
+# Resumo SEM os nomes dos grupos (eles podem carregar nome de pessoa ou de equipe, e a
+# mensagem de erro costuma ir para quem ajuda): só a contagem e como ver à mão (Revisor r47).
+grupos_resumo() {   # grupos_resumo "<saída de grupos_extras>" <conta>
+  case "$1" in "(não deu"*) echo "grupos que não deu para consultar (veja com: id -Gn $2)" ;;
+    *) echo "$(printf '%s\n' "$1" | grep -c .) grupo(s) além dos permitidos (veja com: id -Gn $2)" ;; esac
+}
+# Pastas pessoais: TODAS as casas cadastradas em /home ficam fechadas para "outros"
+# (a do agente fica 750, só dele e do grupo dele). Antes só a de quem instalava
+# e as dos agentes eram fechadas (Revisor r31).
+casas_de_home() {   # as MESMAS que a ponte prova: número ≥ 1000, casas em /home e agente-* (menos o nobody)
+  local l
+  l="$(getent passwd)" || erro "não consegui listar as contas (getent); parei aqui"
+  # Conta elegível com casa que não é caminho absoluto: para (Revisor r39).
+  awk -F: '$3 != 65534 && ($3 >= 1000 || $1 ~ /^agente-/ || $6 ~ /^\/home\/[^\/]+$/) { if ($6 !~ /^\//) { print "ERRO-CASA-RELATIVA"; exit 1 } if ($6 != "/") print $6 }' <<<"$l" | sort -u
+}
+fechar_casas() {
+  local lista
+  # A lista primeiro (consulta que falha ou volta vazia = para; não vira "nada a fechar").
+  lista="$(set -o pipefail; casas_de_home)" && [ -n "$lista" ] || erro "não consegui listar as pastas pessoais das contas; parei aqui"
+  # Cada casa: caminho canônico (nenhum atalho em NENHUMA parte dele), aberta sem seguir
+  # atalho, e o chmod é feito no descritor JÁ aberto (Revisor r34). Pasta que não existe: pula.
+  python3 -I -c '
+import os, stat, sys
+pular = sys.argv[1]
+try: texto = sys.stdin.buffer.read().decode("utf-8")
+except UnicodeDecodeError: sys.exit("caminho de casa com bytes que não são UTF-8; confira à mão")
+for h in texto.split("\n"):
+    if not h or h == pular: continue
+    if not h.startswith("/"): sys.exit("caminho de casa inválido na lista; parei")
+    if not os.path.lexists(h): continue
+    if os.path.realpath(h) != h: sys.exit("uma das pastas pessoais cadastradas tem atalho no caminho; confira à mão (as casas: getent passwd)")
+    # Componente por componente, cada um aberto a partir do anterior, sem seguir atalho.
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for parte in [x for x in h.split("/") if x]:
+            try: novo = os.open(parte, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            finally: os.close(fd)
+            fd = novo
+    except OSError as e:
+        sys.exit("não consegui abrir uma das pastas pessoais cadastradas (%s); confira à mão" % (e.errno and __import__("errno").errorcode.get(e.errno, e.errno)))
+    try:
+        st = os.fstat(fd)
+        if stat.S_IMODE(st.st_mode) & 0o007: os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~0o007)
+    finally: os.close(fd)
+' "" <<<"$lista" || erro "não consegui fechar as pastas pessoais (veja a linha acima); parei aqui"
+}
+# A prova de que o agente não entra em nenhuma delas é da PONTE, em toda partida
+# (inclusive no boot), com as permissões do agente: pasta aberta = a ponte não liga.
+# Contas e grupos só de fontes LOCAIS e enumeráveis (arquivos do sistema; o systemd só
+# cria contas dinâmicas próprias): com LDAP/SSSD/NIS, as conferências de número e de
+# grupo não cobrem tudo, e o instalador para (Revisor r28).
+fontes_locais() {
+  local base fontes f estado
+  # passwd, group e initgroups (grupos suplementares; sem a linha, ela segue a de group).
+  for base in passwd group initgroups; do
+    # Chave até o ":" (com ou sem espaço antes), comentários fora, ações [..] inteiras fora.
+    [ -r /etc/nsswitch.conf ] || erro "não consegui ler /etc/nsswitch.conf; nada foi mudado"
+    fontes="$(sed -e 's/#.*//' /etc/nsswitch.conf | awk -v b="$base" '
+      { i = index($0, ":"); if (!i) next
+        k = substr($0, 1, i - 1); gsub(/[ \t]/, "", k); if (k != b) next
+        r = substr($0, i + 1); gsub(/\[[^]]*\]/, " ", r); n = split(r, f, /[ \t]+/)
+        for (j = 1; j <= n; j++) if (f[j] != "") print f[j]; achou = 1 }
+      END { if (!achou) exit 0 }')" || erro "não consegui ler /etc/nsswitch.conf; nada foi mudado"
+    if [ -z "$fontes" ]; then
+      [ "$base" = initgroups ] && continue
+      erro "/etc/nsswitch.conf sem a linha \"$base:\"; nada foi mudado"
+    fi
+    while IFS= read -r f; do
+      case "$f" in
+        files|systemd) ;;
+        # O Ubuntu de mesa já vem com "sss" na lista, com o SSSD sem configuração e parado:
+        # aí ele não traz conta nenhuma. Configurado, ativo ou estado desconhecido = para.
+        sss)
+          if [ -e /etc/sssd/sssd.conf ] || compgen -G '/etc/sssd/conf.d/*.conf' >/dev/null; then
+            erro "este computador tem o SSSD configurado (contas de rede/empresa). O Escudeiro só funciona com contas locais; nada foi mudado"
+          fi
+          estado="$(systemctl is-active sssd 2>/dev/null || true)"
+          [ "$estado" = inactive ] || erro "não deu para confirmar que o SSSD (contas de rede) está parado (estado: ${estado:-desconhecido}); nada foi mudado" ;;
+        # Ação do NSS ([NOTFOUND=return] etc.) não é fonte.
+        \[*) ;;
+        *) erro "este computador busca contas/grupos também em \"$f\" (/etc/nsswitch.conf, linha $base). O Escudeiro só funciona com contas locais; nada foi mudado" ;;
+      esac
+    done <<<"$fontes"
+  done
+}
+# O número da conta é SÓ dela (as permissões de dono vão por número).
+uid_unico() {   # uid_unico <conta>
+  local u l
+  u="$(id -u "$1" 2>/dev/null)" && [[ "$u" =~ ^[0-9]+$ ]] || erro "não consegui ler o número da conta $1; parei aqui"
+  l="$(getent passwd)" || erro "não consegui listar as contas (getent); parei aqui"
+  [ "$(awk -F: -v u="$u" '$3==u {print $1}' <<<"$l")" = "$1" ] || erro "o número $u não é só da conta $1; confira à mão (parei aqui)"
+}
+# Grupos fechados (Revisor r27-r29): o da PONTE (lê o ponte.env) só com ela; o do AGENTE
+# (lê a memória e a entrada) só com o agente e a ponte. Membros só o permitido, número do
+# grupo só dele, só a conta dona com ele como grupo principal. Consulta que falha = para.
+grupo_fechado() {   # grupo_fechado <grupo> <único membro permitido, ou "">
+  local linha gid membros
+  linha="$(getent group "$1")" || erro "não consegui ler o grupo $1 (getent); parei aqui"
+  gid="$(cut -d: -f3 <<<"$linha")"; membros="$(cut -d: -f4 <<<"$linha")"
+  [[ "$gid" =~ ^[0-9]+$ ]] || erro "não consegui ler o número do grupo $1; parei aqui"
+  [ -z "$membros" ] || [ "$membros" = "$2" ] || erro "o grupo $1 tem membros a mais (veja com: getent group $1). Tire: sudo gpasswd -d <conta> $1 (parei aqui)"
+  linha="$(getent group)" || erro "não consegui listar os grupos (getent); parei aqui"
+  [ "$(awk -F: -v g="$gid" '$3==g {print $1}' <<<"$linha")" = "$1" ] || erro "outro grupo usa o mesmo número do grupo $1 ($gid); confira à mão (parei aqui)"
+  linha="$(getent passwd)" || erro "não consegui listar as contas (getent); parei aqui"
+  [ "$(awk -F: -v g="$gid" '$4==g {print $1}' <<<"$linha")" = "$1" ] || erro "outra conta tem o grupo $1 como principal; confira à mão (parei aqui)"
+}
+grupos_fechados() { grupo_fechado "$PONTE" ""; grupo_fechado "$AGENTE" "$PONTE"; }
+
+# acesso.json (quem pode falar com o agente): a MESMA regra da ponte e do pareamento (r52/r53):
+# ID = número inteiro ou texto só de dígitos, conferido o TIPO antes de converter.
+# 0 = alguém pareado · 1 = lista vazia · 2 = ilegível, fora do formato ou com entrada que não é
+# ID · 3 = Node ausente ou falhou · 4 = não existe · 5 = existe mas não é arquivo comum (atalho,
+# pasta, FIFO...). Nunca mostra o conteúdo.
+acesso_estado() {
+  local rc=0
+  [ -n "$NODE" ] || return 3
+  if [ -L "$DIR/acesso.json" ] || { [ -e "$DIR/acesso.json" ] && [ ! -f "$DIR/acesso.json" ]; }; then return 5; fi
+  [ -e "$DIR/acesso.json" ] || return 4
+  "$NODE" -e 'const fs=require("fs");const ok=x=>(typeof x==="number"&&Number.isSafeInteger(x))||(typeof x==="string"&&/^(0|-?[1-9]\d{0,19})$/.test(x));let d;try{d=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{process.exit(2)}if(!d||!Array.isArray(d.permitidos)||!d.permitidos.every(ok))process.exit(2);process.exit(d.permitidos.length?0:1)' "$DIR/acesso.json" >/dev/null 2>&1 || rc=$?
+  case "$rc" in 0|1|2) return "$rc" ;; *) return 3 ;; esac
 }
 
 acha_codex() {
@@ -109,6 +231,9 @@ acha_codex() {
   done
   return 0
 }
+
+# Contas só locais, antes de qualquer ação (Revisor r28).
+fontes_locais
 
 if [ "$ACAO" = preparar ]; then
   # ── O que precisa estar instalado ─────────────────────────────────────────
@@ -128,6 +253,7 @@ if [ "$ACAO" = preparar ]; then
     passwd -l "$AGENTE" >/dev/null   # sem senha: ninguém entra nela pela tela
     NOVA_CONTA=1
   fi
+  uid_unico "$PONTE"; uid_unico "$AGENTE"   # antes de qualquer chown/install
   [ "$(getent passwd "$AGENTE" | cut -d: -f6)" = "$CASA" ] || erro "a conta $AGENTE já existe com outra pasta pessoal; escolha outro nome"
   # A ponte pode ter UMA regra do sudo: a nossa, para agir como o agente. Qualquer outra = poder demais.
   R_PONTE="$(regras_sudo "$PONTE")"
@@ -136,18 +262,22 @@ if [ "$ACAO" = preparar ]; then
     erro "a conta $PONTE tem poderes de administrador (grupo ou regra do sudo além da nossa); tire antes de seguir"
   fi
   tem_poder "$AGENTE" && erro "a conta $AGENTE tem poderes de administrador (grupo ou regra do sudo); tire antes de seguir"
-  X="$(grupos_extras "$AGENTE")"; [ -z "$X" ] || erro "a conta $AGENTE está em outros grupos ($(echo $X)); ela tem de ser dedicada: sudo gpasswd -d $AGENTE <grupo>"
-  X="$(grupos_extras "$PONTE" "$AGENTE")"; [ -z "$X" ] || erro "a conta $PONTE está em outros grupos ($(echo $X)); ela tem de ser dedicada: sudo gpasswd -d $PONTE <grupo>"
+  X="$(grupos_extras "$AGENTE")"; [ -z "$X" ] || erro "a conta $AGENTE está em $(grupos_resumo "$X" "$AGENTE"); ela tem de ser dedicada: sudo gpasswd -d $AGENTE <grupo>"
+  X="$(grupos_extras "$PONTE" "$AGENTE")"; [ -z "$X" ] || erro "a conta $PONTE está em $(grupos_resumo "$X" "$PONTE"); ela tem de ser dedicada: sudo gpasswd -d $PONTE <grupo>"
+  grupos_fechados
   usermod -aG "$AGENTE" "$PONTE"     # a ponte entra na pasta do agente (lê a memória)
   # /home é do root: o agente não troca a própria casa por um atalho. Mesmo assim, confere antes do chmod.
   [ -d "$CASA" ] && [ ! -L "$CASA" ] && [ "$(stat -c %U "$CASA")" = "$AGENTE" ] || erro "$CASA não é uma pasta comum da conta $AGENTE"
+  # Antes de abrir a casa ao grupo: o grupo da pasta É o do agente e sem ACL (Revisor r30).
+  chgrp "$AGENTE" "$CASA"
+  case "$(ls -ld "$CASA" | cut -c11)" in +) erro "$CASA tem ACL (permissões extras); confira à mão: getfacl $CASA (parei aqui)" ;; esac
+  [ "$(stat -c %G "$CASA")" = "$AGENTE" ] || erro "o grupo de $CASA não é $AGENTE; confira à mão (parei aqui)"
   chmod 750 "$CASA"
   ok "contas $PONTE (ponte) e $AGENTE (agente), sem poderes de administrador"
 
-  # ── Pastas pessoais fechadas: a do agente e a de quem está instalando ────
-  [ -n "${SUDO_USER:-}" ] && [ -d "/home/$SUDO_USER" ] && [ ! -L "/home/$SUDO_USER" ] && chmod o-rwx "/home/$SUDO_USER"
-  for h in /home/agente-*; do [ -d "$h" ] && [ ! -L "$h" ] && chmod o-rwx "$h"; done
-  ok "pastas pessoais fechadas para as outras contas"
+  # ── Pastas pessoais fechadas: TODAS as de /home (Revisor r31) ───────────
+  fechar_casas
+  ok "pastas pessoais (em /home) fechadas para as outras contas"
 
   # ── A regra do sudo: a ponte (e só ela) age como o agente ───────────────
   # umask 0027: o que o Codex cria (a resposta, a memória) fica legível pelo
@@ -217,7 +347,19 @@ if [ "$ACAO" = preparar ]; then
   fi
   chown root:"$PONTE" "$DIR/ponte.env"; chmod 640 "$DIR/ponte.env"
   # Antes do pareamento, o acesso.json é da conta da ponte (o --parear grava nele).
-  [ -f "$DIR/acesso.json" ] || { echo '{"permitidos":[]}' > "$DIR/acesso.json"; chown "$PONTE":"$PONTE" "$DIR/acesso.json"; chmod 600 "$DIR/acesso.json"; }
+  # Sem acesso.json: cria VAZIO (arquivo novo pelo mktemp, já da ponte e 600, e renomeado para
+  # um nome que NÃO existe). Existe e é válido: não mexe. Existe e está estragado, ou não é arquivo
+  # comum: para e manda para o SOCORRO (o conserto é à mão, com a ponte parada).
+  rc=0; acesso_estado || rc=$?
+  case "$rc" in
+    0|1) ;;
+    3) erro "não consegui conferir o acesso.json (o Node falhou)" ;;
+    4) t_="$(mktemp "$DIR/.acesso.json.XXXXXX")" || erro "não consegui criar o acesso.json"
+       { printf '{"permitidos":[]}\n' > "$t_" && chown "$PONTE":"$PONTE" "$t_" && chmod 600 "$t_" \
+         && [ ! -e "$DIR/acesso.json" ] && [ ! -L "$DIR/acesso.json" ] && mv -n "$t_" "$DIR/acesso.json" && [ ! -e "$t_" ]; } \
+         || { rm -f "$t_"; erro "não consegui criar o acesso.json"; } ;;
+    *) erro "o acesso.json da ponte não é um arquivo comum, está ilegível ou fora do formato: veja o linux/SOCORRO.md, item 11" ;;
+  esac
   ok "ponte em $DIR"
 
   # ── Entrada (fotos e arquivos): fora da pasta do agente, pai do root ─────
@@ -294,18 +436,28 @@ EOF
   echo "Próximos passos (Parte 4 do guia):"
   echo "  1. sudo nano $DIR/ponte.env   → cole o token e o nome do agente"
   echo "  2. sudo -iu $AGENTE codex login --device-auth"
-  echo "  3. teste e pareamento (Parte 6); depois: sudo bash $0 ligar $NOME"
+  echo "  3. teste e pareamento (Parte 6); depois: sudo bash linux/instalar-agente.sh ligar $NOME"
   exit 0
 fi
 
 # ── ligar: tranca o acesso.json e liga o serviço ───────────────────────────
-[ -f "$DIR/ponte.mjs" ] || erro "rode primeiro: sudo bash $0 preparar $NOME --agente <Nome> --dono <Nome>"
-"$NODE" -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(!Array.isArray(d.permitidos)||!d.permitidos.some(x=>/^-?\d+$/.test(String(x))))process.exit(1)' "$DIR/acesso.json" \
-  || erro "ninguém pareado ainda: rode o pareamento (Parte 6.2 do guia) antes"
+[ -f "$DIR/ponte.mjs" ] || erro "rode primeiro: sudo bash linux/instalar-agente.sh preparar $NOME --agente <Nome> --dono <Nome>"
+rc=0; acesso_estado || rc=$?
+case "$rc" in
+  0) ;;
+  1) erro "ninguém pareado ainda: rode o pareamento (guia) antes" ;;
+  3) erro "não consegui conferir o pareamento: o Node falhou ou não está instalado (guia)" ;;
+  4) erro "não achei o acesso.json da ponte: rode o preparar de novo (ele cria) e pareie (guia)" ;;
+  *) erro "o acesso.json da ponte não é um arquivo comum, está ilegível ou fora do formato: veja o linux/SOCORRO.md, item 11" ;;
+esac
 # As contas de novo (alguém pode ter mexido depois do preparar).
 tem_poder "$AGENTE" && erro "a conta $AGENTE ganhou poderes de administrador (grupo ou regra do sudo); tire antes de ligar"
-X="$(grupos_extras "$AGENTE")"; [ -z "$X" ] || erro "a conta $AGENTE entrou em outros grupos ($(echo $X)); tire antes de ligar: sudo gpasswd -d $AGENTE <grupo>"
-X="$(grupos_extras "$PONTE" "$AGENTE")"; [ -z "$X" ] || erro "a conta $PONTE entrou em outros grupos ($(echo $X)); tire antes de ligar: sudo gpasswd -d $PONTE <grupo>"
+X="$(grupos_extras "$AGENTE")"; [ -z "$X" ] || erro "a conta $AGENTE entrou em $(grupos_resumo "$X" "$AGENTE"); tire antes de ligar: sudo gpasswd -d $AGENTE <grupo>"
+X="$(grupos_extras "$PONTE" "$AGENTE")"; [ -z "$X" ] || erro "a conta $PONTE entrou em $(grupos_resumo "$X" "$PONTE"); tire antes de ligar: sudo gpasswd -d $PONTE <grupo>"
+uid_unico "$PONTE"; uid_unico "$AGENTE"
+grupos_fechados
+# Contas novas desde o preparar: fecha de novo (a ponte prova na partida).
+fechar_casas
 R_PONTE="$(regras_sudo "$PONTE")"
 if [ "$(id -u "$PONTE" 2>/dev/null || echo 0)" = 0 ] || id -Gn "$PONTE" | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|root' || [ "$R_PONTE" = ERRO ] || grep -vqE "^[[:space:]]+\($AGENTE\) NOPASSWD: ALL\$" <<<"$R_PONTE"; then
   erro "a conta $PONTE tem poderes além da regra da ponte; confira /etc/sudoers.d e os grupos dela"
@@ -321,7 +473,7 @@ falha() {
        && install -o root -g root -m 644 "$DIR/VERSAO.anterior" "$DIR/VERSAO"; then
       if systemctl restart "ponte-$NOME.service" 2>/dev/null; then
         echo "↩️  a versão nova falhou: voltei os arquivos para a ponte anterior e pedi para religar." >&2
-        echo "   Ainda NÃO está confirmado que ela ficou pronta: rode de novo  sudo bash $0 ligar $NOME" >&2
+        echo "   Ainda NÃO está confirmado que ela ficou pronta: rode de novo  sudo bash linux/instalar-agente.sh ligar $NOME" >&2
       else
         echo "↩️  voltei os arquivos para a ponte anterior, mas o serviço NÃO religou: journalctl -u ponte-$NOME -n 30" >&2
       fi

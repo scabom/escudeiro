@@ -53,6 +53,9 @@ cofre) e a outra roda o agente (no Mac, Codex ou Claude; no Linux, Codex), que n
 suas pastas. Por isso o áudio funciona com segurança e o agente pode **mandar arquivos** pelo
 Telegram (PDF, Word, planilha, imagem), sempre com um botão "Enviar" seu antes de cada envio.
 
+A cerca protege você **do agente**. Quem administra o computador é de confiança: um administrador
+que mexa de propósito nas contas escondidas consegue desfazê-la (os guias explicam).
+
 No jeito simples do Mac (`INSTALAR.md`), tudo roda na sua própria conta: é mais rápido de
 instalar, mas o agente consegue ler o token do bot, e o envio de arquivos fica desligado. Se um
 dia o token vazar, revogue no @BotFather (`/revoke`) e gere outro.

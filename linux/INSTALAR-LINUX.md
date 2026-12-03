@@ -1,6 +1,6 @@
 # Instalar o Escudeiro num computador Linux (motor Codex)
 
-Escudeiro 1.1.0 (ponte 0.7.5). Um computador (pode ser antigo) vira servidor ligado 24 horas, com
+Escudeiro 1.1.0 (ponte 0.7.6). Um computador (pode ser antigo) vira servidor ligado 24 horas, com
 **um ou mais agentes**, um para cada pessoa. Só com o motor Codex (assinatura do ChatGPT).
 Testado no Ubuntu 26.04 (Xubuntu).
 Leva umas 2 horas na primeira vez, mais uns 30 minutos por agente.
@@ -18,6 +18,13 @@ Leva umas 2 horas na primeira vez, mais uns 30 minutos por agente.
 
 `<nome>` é um nome curto: de 2 a 16 letras minúsculas e números, começando por letra, sem acento e sem espaço.
 
+**De quem o Escudeiro protege.** Ele protege você **do agente**: o agente (e quem conseguir
+enganá-lo por uma mensagem, um arquivo ou uma página) não lê os segredos da ponte, não sai da pasta
+dele e não mexe nas suas pastas. Quem administra o computador (quem tem a senha de administrador) é
+de confiança: o instalador confere as contas, os grupos e as permissões, mas um administrador que
+mexa de propósito nas contas escondidas depois da instalação consegue desfazer a cerca. Por isso:
+só administre o computador quem cuida dele.
+
 ## Antes de começar
 
 1. **Backup**: o Windows (e tudo o que está no disco) vai ser apagado.
@@ -26,6 +33,8 @@ Leva umas 2 horas na primeira vez, mais uns 30 minutos por agente.
 4. Para cada pessoa: a conta do **ChatGPT** dela (Plus ou Pro; uma conta por pessoa, sem dividir)
    e o **Telegram** no celular dela.
 5. O Escudeiro: o zip da versão, baixado da página do projeto no GitHub (Releases ou "Code → Download ZIP").
+6. Contas **locais** (o normal num Xubuntu instalado em casa). Computador de empresa, ligado a
+   diretório de rede (LDAP, Active Directory pelo SSSD), não é suportado: o instalador para e avisa.
 
 Senhas, token do bot e chave da Groq: **quem digita é a própria pessoa**, ali no computador.
 Nada disso passa por mensagem.
@@ -215,7 +224,10 @@ Ele tranca o pareamento, confere tudo, liga o serviço `ponte-<nome>` e espera a
    A primeira resposta pode levar um ou dois minutos (computador antigo).
 2. **Memória:** "anota que minha fruta favorita é manga". Confira:
 
-       sudo -u agente-<nome> grep -i manga /home/agente-<nome>/agente/working-memory.md
+       sudo -u agente-<nome> grep -ri manga /home/agente-<nome>/agente/working-memory.md /home/agente-<nome>/agente/memoria
+
+   Tem que aparecer a LINHA com a preferência, no caderninho `working-memory.md` ou numa seção
+   da pasta `memoria/` (como `preferencias.md`): o agente escolhe onde guardar.
 
 3. **Reinício:** `sudo reboot`. Uns 2 minutos depois de ligar, mande "oi" de novo, sem entrar na tela.
 

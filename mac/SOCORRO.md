@@ -22,7 +22,7 @@ Tem que dizer "state = running" e mostrar um "pid". O que aconteceu por último:
 - `PONTE-PAROU: ...` → ela mesma explica o motivo e o que fazer.
 - `codex falhou` (ou o Claude devolveu erro) → o problema é no motor: veja o item 4.
 
-Para religar: `sudo launchctl kickstart -k system/com.escudeiro.ponte-<nome>`.
+Para religar (de dentro da pasta do pacote; ele confere as contas antes): `sudo bash mac/instalar-agente.sh ligar <nome>`.
 O serviço não aparece? Ligue de novo com o instalador (de dentro da pasta do
 pacote): `sudo bash mac/instalar-agente.sh ligar <nome>`.
 
@@ -42,10 +42,10 @@ Motor Codex:
 
 Motor Claude:
 
-    sudo -u agente-<nome> -H /bin/zsh -c 'cd ~ && ~/.local/bin/claude auth status'
+    sudo -u agente-<nome> -H /bin/zsh -c 'cd ~ && /Library/Escudeiro/claude/bin/claude auth status'
 
 - Não está logado (ou o token venceu, depois de 1 ano)? Gere outro com
-  `sudo -u agente-<nome> -H /bin/zsh -c 'cd ~ && ~/.local/bin/claude setup-token'` e guarde com
+  `sudo -u agente-<nome> -H /bin/zsh -c 'cd ~ && /Library/Escudeiro/claude/bin/claude setup-token'` e guarde com
   `sudo bash mac/instalar-agente.sh token-claude <nome>` (de dentro da pasta do pacote), com a ponte
   desligada antes (`sudo launchctl bootout system/com.escudeiro.ponte-<nome>`) e religada depois
   (`sudo bash mac/instalar-agente.sh ligar <nome>`).
@@ -62,7 +62,7 @@ ao normal. A memória em arquivos (`working-memory.md` e `memoria/`) continua l�
 Alguém (talvez o próprio agente, enganado por um documento) criou uma pasta
 `.codex` dentro da pasta do agente. Ela poderia afrouxar as travas:
 
-    sudo -u agente-<nome> rm -rf /Users/agente-<nome>/agente/.codex && sudo launchctl kickstart -k system/com.escudeiro.ponte-<nome>
+    sudo -u agente-<nome> rm -rf /Users/agente-<nome>/agente/.codex && sudo bash mac/instalar-agente.sh ligar <nome>
 
 ## 6b. A ponte diz "outra ponte acabou de abrir junto"
 
@@ -121,3 +121,88 @@ O caderninho do agente virou um atalho ou algo que não é um arquivo comum. A
 ponte não lê, para não colar na conversa um arquivo de fora da pasta. O agente
 continua funcionando; peça para quem ajudou na instalação conferir a pasta
 `/Users/agente-<nome>/agente`.
+
+## 11. Depois de atualizar o macOS, o agente não volta
+
+A atualização do macOS pode mexer nas contas escondidas (troca o nome completo delas)
+e apagar pastas de registro. Da pasta do pacote do Escudeiro, rode de novo, com o mesmo
+motor de antes:
+
+    sudo bash mac/instalar-agente.sh preparar <nome> --motor <o mesmo>
+    sudo bash mac/instalar-agente.sh ligar <nome>
+
+O `preparar` reconhece as contas pelo identificador que guardou na instalação (no arquivo
+`/Library/Escudeiro/.marca-<conta>`), devolve a marca no nome completo delas e recria as
+pastas e o serviço, sem mexer no `ponte.env` nem na memória do agente. Token do bot, login
+e pareamento continuam valendo.
+
+**Ele diz que a CONTA "não é do Escudeiro"?** Pare e peça ajuda a quem fez a instalação. Só
+há um caso em que dá para resolver à mão: uma instalação feita ANTES de o Escudeiro guardar o
+identificador (versões de teste), em que as CONTAS perderam a marca. (Se quem recusa é o GRUPO,
+não mexa: peça ajuda.) Confira as três coisas:
+
+1. O arquivo do identificador NÃO existe (tem que responder "No such file"):
+
+       sudo ls -l /Library/Escudeiro/.marca-ponte-<nome> /Library/Escudeiro/.marca-agente-<nome>
+
+   Se ele existe e o `preparar` recusa, a conta foi recriada por alguém depois da instalação:
+   **não mexa**.
+2. Quem instalou confirma que as duas contas são as da instalação original (ninguém apagou nem
+   criou contas com esses nomes depois) e os dados batem:
+
+       dscl . -read /Users/ponte-<nome> NFSHomeDirectory UserShell UniqueID
+       dscl . -read /Users/agente-<nome> NFSHomeDirectory UserShell UniqueID
+
+   `/Library/Escudeiro/casa-ponte-<nome>` com `/usr/bin/false`, `/Users/agente-<nome>` com
+   `/bin/zsh`, números entre 450 e 499.
+3. Só então devolva a marca e rode o `preparar` (ele grava o arquivo do identificador):
+
+       sudo dscl . -create /Users/ponte-<nome> RealName "Escudeiro: ponte de <nome>"
+       sudo dscl . -create /Users/agente-<nome> RealName "Escudeiro: agente <nome>"
+
+**Sobrou só o grupo, sem a conta** (o `preparar` diz "já existe um grupo ... sem a conta")?
+O `preparar` não recria a conta por cima de um grupo que sobrou. Se o grupo tem a marca do
+Escudeiro (`dscl . -read /Groups/ponte-<nome> RealName`) e quem instalou confirma, apague o
+grupo (`sudo dscl . -delete /Groups/ponte-<nome>`) e rode o `preparar`: ele cria conta e grupo
+novos. Sobrou só a conta, sem o grupo? Não mexa: peça ajuda.
+
+## 12. "O acesso.json da ponte não é um arquivo comum, está ilegível ou fora do formato"
+
+O arquivo que guarda quem pode falar com o agente estragou (ou virou atalho/pasta). A ponte não
+liga com ele assim (seria arriscado adivinhar quem pode entrar). O conserto é feito por quem
+administra o computador, com a ponte PARADA:
+
+1. Desligue a ponte e confira que parou (repita a conferência até dizer que parou):
+
+       sudo launchctl bootout system/com.escudeiro.ponte-<nome>
+       sudo launchctl print system/com.escudeiro.ponte-<nome> >/dev/null 2>&1; echo $?
+
+   `113` = parada (o serviço nem está carregado). `0` = AINDA carregado: espere uns segundos e
+   confira de novo. Qualquer outro número = não deu para conferir: não siga, peça ajuda.
+
+2. Veja o que está no lugar do arquivo (uma linha começando com `-`, `l` ou `d`; se disser
+   "No such file", o arquivo já não existe: pule direto para o passo 3):
+
+       sudo ls -ld /Library/Escudeiro/ponte-<nome>/acesso.json
+
+   Arquivo comum (`-`) ou atalho (`l`): apague só essa entrada (num atalho, o `rm` apaga o
+   atalho, não o que ele aponta):
+
+       sudo rm /Library/Escudeiro/ponte-<nome>/acesso.json
+
+   Pasta (`d`) ou outra coisa: não apague, peça ajuda.
+3. Rode o `preparar` de novo (ele cria o arquivo vazio, com o dono e a permissão certos), pareie
+   de novo (a MESMA pessoa: `--mesma-pessoa`; a lista de quem já foi dona fica na pasta estado) e,
+   por fim, o `ligar` (que tranca o arquivo de novo):
+
+       sudo bash mac/instalar-agente.sh preparar <nome> --motor <o mesmo>
+
+   Pareie de novo. Este conserto é só para a MESMA pessoa de antes (por isso o `--mesma-pessoa`).
+   Se quem vai usar o agente agora é OUTRA pessoa, não siga daqui: o caminho é um agente novo para
+   ela (veja o item 8, "Celular perdido ou roubado").
+
+       sudo -u ponte-<nome> -H node /Library/Escudeiro/ponte-<nome>/ponte.mjs --parear --mesma-pessoa
+
+   E religue (ele confere tudo e tranca o arquivo de novo):
+
+       sudo bash mac/instalar-agente.sh ligar <nome>

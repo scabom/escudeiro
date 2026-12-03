@@ -174,7 +174,9 @@ function semToken(t) {
 }
 function paraTela(t) {
   t = semToken(t);
-  if (process.stdout.isTTY) return t;
+  // No terminal, a tela fica inteira (é de quem administra), MENOS no --testar e no
+  // --conferir: as linhas com ❌ deles vão para quem ajuda, então saem sem caminho (r41).
+  if (process.stdout.isTTY && !process.argv.includes('--testar') && !process.argv.includes('--conferir')) return t;
   // Pode ser chamada antes de as constantes existirem (erro bem no começo):
   // cada uma é lida com cuidado.
   const ler = f => { try { return f(); } catch { return ''; } };
@@ -183,6 +185,11 @@ function paraTela(t) {
     [ler(() => AQUI), '<pasta da ponte>'], [os.homedir(), '<casa>']]
     .filter(([c]) => c && c.length > 1).sort((a, b) => b[0].length - a[0].length);
   for (const [c, rot] of trocas) t = t.split(c).join(rot);
+  // Nomes de conta (do agente e da própria ponte) também saem das linhas de suporte (r42),
+  // só como PALAVRA inteira (um nome curto não estraga outras palavras).
+  for (const [c, rot] of [[ler(() => CONTA), '<conta do agente>'], [ler(() => os.userInfo().username), '<conta da ponte>']]) {
+    if (c && c.length > 1) t = t.replace(new RegExp(`(?<![\\w-])${c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'g'), rot);
+  }
   return t.replace(/\/(home|Users)\/[^\/\s'"]+/g, '<casa de uma conta>').replace(/-?\b\d{6,}\b/g, '<número>');
 }
 
@@ -351,19 +358,40 @@ const CODEX_JS = acharCodex();
 // do Node) e roda SEMPRE como a conta do agente, pelo sudo. Onde procurar: o
 // CLAUDE_BIN do ponte.env, o instalador oficial na casa do agente
 // (~/.local/bin/claude) e os lugares comuns do npm e do Homebrew.
+// v0.7.6 (Revisor r31-r33): com conta separada, o Claude que roda tem de ser uma
+// instalação do ADMINISTRADOR num prefixo PRÓPRIO do Escudeiro (não o /usr/local,
+// que o Homebrew deixa de outro dono): sudo -H npm install -g --prefix <CLAUDE_PREFIXO>
+// @anthropic-ai/claude-code. Nunca a da casa do agente: é ele quem aplica a cerca.
+// O arquivo e TODAS as pastas acima dele: do root, sem atalho, sem escrita nem ACL
+// para outros. Devolve o caminho canônico APROVADO (o mesmo que roda), ou ''.
+const npmClaude = pre => path.join(pre, 'lib', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+const CLAUDE_PREFIXO = MAC ? '/Library/Escudeiro/claude' : '/opt/escudeiro-claude';
+function semAcl(d) {
+  if (!MAC) return true;
+  try { return execFileSync('/bin/ls', ['-lde', d], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }).trim().split(/\r?\n/).length === 1; } catch { return false; }
+}
+function claudeDoAdmin() {
+  try {
+    const real = fs.realpathSync(npmClaude(CLAUDE_PREFIXO));
+    const s = fs.statSync(real);
+    if (!s.isFile() || (s.mode & 0o111) === 0) return '';
+    for (let d = real; ; d = path.dirname(d)) {
+      const e = fs.lstatSync(d);
+      if (e.isSymbolicLink() || e.uid !== 0 || (e.mode & 0o022) !== 0 || !semAcl(d)) return '';
+      if (d === path.dirname(d)) return real;
+    }
+  } catch { return ''; }
+}
 function acharClaude() {
-  const npm = pre => path.join(pre, 'lib', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+  if (CONTA) return claudeDoAdmin();
   const candidatos = [
     CONF.CLAUDE_BIN,
-    CASA_AGENTE && path.join(CASA_AGENTE, '.local', 'bin', 'claude'),
-    npm('/usr/local'), npm('/opt/homebrew'), npm('/usr'),
+    npmClaude('/usr/local'), npmClaude('/opt/homebrew'), npmClaude('/usr'),
     '/usr/local/bin/claude', '/opt/homebrew/bin/claude',
+    path.join(os.homedir(), '.local', 'bin', 'claude'),
   ].filter(Boolean);
-  // "Existe" do ponto de vista do AGENTE (a ponte pode não enxergar a casa dele).
   for (const c of candidatos) {
-    if (!path.isAbsolute(c)) continue;
-    if (CONTA && /EXISTE/.test(rodarComoAgente('try{require("fs").accessSync(process.argv[1],require("fs").constants.X_OK);console.log("EXISTE")}catch{}', c))) return c;
-    if (!CONTA && fs.existsSync(c)) return c;
+    if (path.isAbsolute(c) && fs.existsSync(c)) return c;
   }
   return '';
 }
@@ -376,6 +404,21 @@ const claudeBin = () => (CLAUDE_BIN_CACHE ??= acharClaude());
 // mora o login do Codex). O sudo limpa as variáveis de ambiente da ponte.
 function comoAgente(args) {
   return CONTA ? ['sudo', ['-n', '-u', CONTA, '-H', '--', process.execPath, ...args]] : [process.execPath, args];
+}
+// v0.7.6 (Revisor r31): no jeito completo (conta separada), o Codex roda com
+// /tmp e o TMPDIR FORA da cerca de escrita: o temporário do agente passa a ser
+// uma pasta dentro da pasta dele (.tmp), e a cerca não abre mais nada fora dela.
+const TMP_AGENTE = path.join(PASTA_AGENTE, '.tmp');
+const TMP_EXCLUI = CONTA ? ['-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true'] : [];
+function comoAgenteCodex(args) {
+  return CONTA ? ['sudo', ['-n', '-u', CONTA, '-H', '--', '/usr/bin/env', `TMPDIR=${TMP_AGENTE}/`, process.execPath, ...args]] : [process.execPath, args];
+}
+function garantirTmpAgente() {
+  if (!CONTA) return;
+  // A CONTA do agente (fora da cerca) cria e confere a .tmp antes de cada chamada:
+  // pasta comum, sem atalho, dela, só dela. Não deu = a conversa não começa (Revisor r32).
+  const r = rodarComoAgente('const fs=require("fs"),os=require("os");const d=process.argv[1];try{fs.mkdirSync(d,{recursive:true,mode:0o700})}catch{}try{let s=fs.lstatSync(d);if(s.isDirectory()&&!s.isSymbolicLink()&&s.uid===process.getuid()&&(s.mode&0o7777)!==0o700){const fd=fs.openSync(d,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);try{fs.fchmodSync(fd,0o700)}finally{fs.closeSync(fd)}s=fs.lstatSync(d)}if(!(s.isDirectory()&&!s.isSymbolicLink()&&s.uid===process.getuid()&&(s.mode&0o7777)===0o700)){console.log("NAO");process.exit(0)}const t=d+"/.teste-"+require("crypto").randomBytes(12).toString("hex");fs.writeFileSync(t,"x",{flag:"wx"});fs.rmSync(t);console.log("OK")}catch{console.log("NAO")}', TMP_AGENTE);
+  if (!/OK/.test(r)) morrer(`a pasta temporária do agente (${TMP_AGENTE}) não está utilizável (tem de ser uma pasta comum dele, 700).`, `apague-a e rode o --testar (${GUIA}).`);
 }
 // O mesmo, para um programa que não é o node (o Claude Code).
 // v0.7.4 (Revisor r10): CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 = o Claude tira as
@@ -390,6 +433,12 @@ function comoAgenteBin(bin, args) {
 // o console.log do node se perde quando o processo termina (o echo do shell
 // não). Os scripts de teste escrevem com fs.writeSync, que não se perde.
 const ESCRITA_SEGURA = 'const console={log:(...a)=>require("fs").writeSync(1,a.join(" ")+"\\n")};';
+// O mesmo, com dados pela ENTRADA PADRÃO (não aparecem na linha de comando; se o sudo da
+// máquina estiver configurado para gravar a entrada padrão, eles ficam nesse registro).
+function rodarComoAgenteEntrada(script, entrada) {
+  const [exe, a] = comoAgente(['-e', ESCRITA_SEGURA + script]);
+  try { return execFileSync(exe, a, { encoding: 'utf8', windowsHide: true, timeout: 60 * 1000, cwd: '/', input: entrada, stdio: ['pipe', 'pipe', 'pipe'] }); } catch { return ''; }
+}
 function rodarComoAgente(script, ...args) {
   const [exe, a] = comoAgente(['-e', ESCRITA_SEGURA + script, ...args]);
   try { return execFileSync(exe, a, { encoding: 'utf8', windowsHide: true, timeout: 60 * 1000, cwd: '/', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return ''; }
@@ -470,7 +519,7 @@ function argsDoCodex(sessao, imagens, resp) {
   args.push('--skip-git-repo-check',
     '-c', 'sandbox_mode=workspace-write',
     '-c', 'approval_policy=never',
-    ...TRAVAS_EXTRAS,
+    ...TRAVAS_EXTRAS, ...TMP_EXCLUI,
     '-o', resp);
   if (sessao) args.push(sessao);
   args.push('-');
@@ -532,7 +581,12 @@ function rodarCodex(sessao, pergunta, imagens) {
     // Um arquivo de resposta por execução: duas execuções nunca misturam respostas.
     // v0.6.0: nome sorteado (ninguém adivinha para preparar um atalho antes).
     const resp = path.join(RESPOSTAS, `resposta-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.txt`);
-    const [exe, argsReais] = CLAUDE ? argsDoClaude(sessao, imagens) : comoAgente(argsDoCodex(sessao, imagens, resp));
+    // v0.7.6 (Revisor r33): antes de cada conversa, nenhum processo da conta do agente vivo
+    // (um que tivesse sobrado poderia trocar a pasta entre a conferência e a partida).
+    if (CONTA) contaDoAgenteParada();
+    if (CONTA && !pastaAgenteOk()) morrer(`a pasta do agente (${PASTA_AGENTE}) não é mais uma pasta comum no lugar combinado (virou atalho?).`, `confira à mão e rode o --testar (${GUIA}).`);
+    if (!CLAUDE) garantirTmpAgente();
+    const [exe, argsReais] = CLAUDE ? argsDoClaude(sessao, imagens) : comoAgenteCodex(argsDoCodex(sessao, imagens, resp));
     if (CLAUDE && imagens.length) pergunta += `\n\n[ponte: ${imagens.length === 1 ? 'a imagem que ela mandou está' : 'as imagens que ela mandou estão'} em: ${imagens.join(' , ')} (abra com a ferramenta Read para ver)]`;
     const inicio = Date.now();
     const filho = spawn(exe, argsReais, { cwd: PASTA_AGENTE, windowsHide: true });
@@ -599,8 +653,8 @@ function rodarCodex(sessao, pergunta, imagens) {
           // Linux com conta separada: sobrou algum processo da conta do agente?
           // (o pgrep sai com 1 quando não acha nada; outro erro = na dúvida, sobrou)
           if (!sobrou && CONTA) {
-            try { execFileSync('pgrep', ['-u', CONTA], { stdio: 'ignore', timeout: 15000 }); sobrou = true; }
-            catch (e) { sobrou = !(e && e.status === 1); }
+            try { sobrou = processosDoAgente().length > 0; }
+            catch { sobrou = true; }
           }
           if (sobrou) {
             // Marca em estado\: o iniciador religa a ponte em 60 s, e ela não
@@ -627,8 +681,8 @@ function rodarCodex(sessao, pergunta, imagens) {
         try { execFileSync('sudo', ['-n', '-u', CONTA, '--', 'pkill', '-KILL', '-u', CONTA], { stdio: 'ignore', timeout: 15000 }); } catch { }
         try { execFileSync('sleep', ['2'], { stdio: 'ignore' }); } catch { }
         let sobrou;
-        try { execFileSync('pgrep', ['-u', CONTA], { stdio: 'ignore', timeout: 15000 }); sobrou = true; }
-        catch (e) { sobrou = !(e && e.status === 1); }
+        try { sobrou = processosDoAgente().length > 0; }
+        catch { sobrou = true; }
         if (sobrou) {
           try { fs.writeFileSync(path.join(ESTADO, 'codex-preso.txt'), new Date().toISOString()); } catch { }
           morrer('sobrou processo do agente depois do tempo esgotado; parei para não ter dois trabalhando ao mesmo tempo.', 'reinicie o computador (sudo reboot).');
@@ -980,19 +1034,46 @@ function configDoCodexPerigosa() {
   return /danger-full-access|dangerously|bypass|writable_roots|mcp_servers|^\s*["']?notify["']?\s*=/im.test(ativo);
 }
 
+// v0.7.6 (Revisor r51-r53): UMA regra para o acesso.json, usada na conferência, no ligar,
+// na autorização, no pareamento e (a mesma) nos instaladores. ID válido = número inteiro
+// ou texto só de dígitos (com "-" opcional), conferido o TIPO antes de converter.
+// Texto: decimal CANÔNICO (sem zero à esquerda, sem "+", sem "-0"), igual a String(chat.id).
+const idValido = x => (typeof x === 'number' && Number.isSafeInteger(x)) || (typeof x === 'string' && /^(0|-?[1-9]\d{0,19})$/.test(x));
+// 'ok' (alguém) · 'vazio' (lista vazia) · 'ausente' · 'invalido' (atalho, não é arquivo comum,
+// ilegível, fora do formato ou com entrada que não é ID). Sem seguir atalho, sem abrir FIFO.
+function lerAcessoBruto() {
+  // UM descritor: aberto sem seguir atalho e sem bloquear (FIFO), e o tipo conferido NELE.
+  const fd = fs.openSync(ACESSO_ARQ, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw Object.assign(new Error('não é arquivo comum'), { code: 'NAOARQUIVO' });
+    return fs.readFileSync(fd, 'utf8');
+  } finally { fs.closeSync(fd); }
+}
+function estadoDoAcesso() {
+  try { fs.lstatSync(ACESSO_ARQ); } catch (e) { return e && e.code === 'ENOENT' ? 'ausente' : 'invalido'; }
+  let d;
+  try { d = JSON.parse(lerAcessoBruto()); } catch { return 'invalido'; }
+  if (!d || !Array.isArray(d.permitidos) || !d.permitidos.every(idValido)) return 'invalido';
+  return d.permitidos.length ? 'ok' : 'vazio';
+}
+const SOCORRO_ACESSO = MAC ? 'mac/SOCORRO.md, item 12' : 'linux/SOCORRO.md, item 11';
 function lerAcesso() {
   try {
-    const d = JSON.parse(lerTexto(ACESSO_ARQ, '{}'));
-    return (d.permitidos || []).map(String);
+    // Só vale um arquivo VÁLIDO inteiro (a mesma regra de estadoDoAcesso); senão, ninguém entra.
+    if (estadoDoAcesso() !== 'ok') return [];
+    const d = JSON.parse(lerAcessoBruto());
+    return Array.isArray(d.permitidos) && d.permitidos.every(idValido) ? d.permitidos.map(String) : [];
   } catch { return []; }
 }
 
 // No pareamento, acesso.json ilegível ou estragado NÃO vale como "ninguém
 // pareado ainda": a ponte para e pede conserto, em vez de deixar entrar.
 function acessoParaParear() {
-  if (!fs.existsSync(ACESSO_ARQ)) return [];
+  const ea = estadoDoAcesso();
+  if (ea === 'ausente') return [];
+  if (ea === 'invalido') morrer('o acesso.json da ponte não é um arquivo comum, está ilegível ou fora do formato.', CONTA ? `veja o ${SOCORRO_ACESSO} antes de parear.` : 'apague o arquivo e pareie de novo.');
   let d;
-  try { d = JSON.parse(fs.readFileSync(ACESSO_ARQ, 'utf8')); } catch (e) {
+  try { d = JSON.parse(lerAcessoBruto()); } catch (e) {
     morrer(`não consegui ler o acesso.json (${e && e.code ? e.code : 'conteúdo estragado'}).`, 'confira a dona e as permissões do arquivo (guia, Parte 6) antes de parear.');
   }
   if (!d || !Array.isArray(d.permitidos)) morrer('o acesso.json está fora do formato.', 'ele tem que ser {"permitidos":[...]}.');
@@ -1100,18 +1181,24 @@ function configNaPastaDoAgente() {
 //       'ligar'  (roda na conta do AGENTE, com tudo conferido)
 //       'conferir' (o mesmo que ligar, sem exigir quem já está pareado)
 function conferir(modo) {
-  fs.mkdirSync(ESTADO, { recursive: true });
+  try { fs.mkdirSync(ESTADO, { recursive: true }); }
+  catch (e) { console.log(`❌ não consegui criar a pasta estado da ponte (${(e && e.code) || 'erro'}): confira as permissões da pasta da ponte.`); process.exit(1); }
   const [maior] = process.versions.node.split('.').map(Number);
   if (maior < 18) morrer(`este Node é o ${process.versions.node}; a ponte precisa do 18 ou mais novo.`, 'instale o Node 22 LTS (nodejs.org).');
   if (!TOKEN || !/^\d+:[\w-]{20,}$/.test(TOKEN)) morrer('o token do bot não está no ponte.env (ou está incompleto).',
     `abra ${CONF_ARQ} num editor de texto e cole o token do BotFather na linha TELEGRAM_BOT_TOKEN=`);
   if (!API || !apiValida(API_CRU)) morrer('o TELEGRAM_API do ponte.env não é um endereço https:// simples.',
     'deixe a linha TELEGRAM_API vazia (usa o oficial) ou escreva só https://<servidor>, sem caminho.');
-  if (modo === 'parear') return;
+  // r55: acesso.json estragado é avisado ANTES de qualquer conversa com o Telegram.
+  if (modo === 'parear') {
+    if (estadoDoAcesso() === 'invalido') morrer('o acesso.json da ponte não é um arquivo comum, está ilegível ou fora do formato.',
+      CONTA ? `veja o ${SOCORRO_ACESSO} antes de parear.` : 'apague o arquivo e pareie de novo.');
+    return;
+  }
   if (GROQ_KEY && !/^gsk_[\w-]{20,}$/.test(GROQ_KEY)) console.log('⚠️  A chave da Groq no ponte.env parece incompleta (devia começar com gsk_). Sem ela, a ponte não transcreve áudio.');
 
   // v0.6.0: no Linux, sem a conta separada os comandos do agente leriam o token. Não liga.
-  if (!['codex', 'claude'].includes(MOTOR)) morrer(`MOTOR=${MOTOR} no ponte.env não existe.`, 'use MOTOR=codex ou MOTOR=claude (vazio = codex).');
+  if (!['codex', 'claude'].includes(MOTOR)) morrer('a linha MOTOR= do ponte.env tem um valor que não existe (use codex ou claude).', 'use MOTOR=codex ou MOTOR=claude (vazio = codex).');
   if (CLAUDE && !CONTA) morrer('o motor Claude pela ponte só liga com o agente numa conta separada (CONTA_AGENTE= vazia).',
     'instale com o instalador do Mac (mac/INSTALAR-MAC.md) ou do Linux; sem conta separada, o jeito do Claude é o plugin do Telegram (INSTALAR.md).');
   if (process.platform === 'linux' && !CONTA) morrer('no Linux, a ponte só liga com o agente numa conta separada (CONTA_AGENTE= no ponte.env está vazia).',
@@ -1120,14 +1207,15 @@ function conferir(modo) {
   if (ehAdministrador()) morrer('esta conta é ADMINISTRADORA, e assim a ponte não liga o agente.',
     'rode na conta "Agente" (conta padrão, sem administrador). É ela que impede o agente de mexer nas coisas da dona.');
   if (CLAUDE) {
-    if (!claudeBin()) morrer(`não achei o Claude Code da conta ${CONTA}.`, `instale nela: sudo -iu ${CONTA}, e depois curl -fsSL https://claude.ai/install.sh | bash (ou informe CLAUDE_BIN no ponte.env).`);
-    if (!fs.existsSync(path.join(PASTA_AGENTE, 'CLAUDE.md'))) morrer(`não achei o CLAUDE.md em ${PASTA_AGENTE}.`,
+    if (!claudeBin()) morrer(CONTA ? `não achei o Claude Code do administrador em ${CLAUDE_PREFIXO} (tudo do root, sem escrita nem ACL para outros).` : 'não achei o Claude Code.',
+      CONTA ? `instale: sudo -H npm install -g --prefix ${CLAUDE_PREFIXO} @anthropic-ai/claude-code (${GUIA}, Parte 1).` : 'instale o Claude Code (ou informe CLAUDE_BIN no ponte.env).');
+    if (!fs.existsSync(path.join(PASTA_AGENTE, 'CLAUDE.md'))) morrer('não achei o CLAUDE.md na pasta do agente (PASTA_AGENTE do ponte.env).',
       'confira a linha PASTA_AGENTE= do ponte.env: ela aponta pra pasta do agente, onde mora o CLAUDE.md.');
   }
   if (!CLAUDE && !CODEX_JS) morrer('não achei o Codex desta conta.', 'nesta conta, rode: npm install -g @openai/codex  (ou informe CODEX_JS no ponte.env).');
   if (!CLAUDE && configDoCodexPerigosa()) morrer('o config.toml do Codex pede algo que abre a cerca (sem cerca, pastas extras, MCP ou notify).',
     'tire essa linha do config.toml (pasta .codex desta conta). Este agente roda sempre com a cerca fechada.');
-  if (!CLAUDE && !fs.existsSync(path.join(PASTA_AGENTE, 'AGENTS.md'))) morrer(`não achei o AGENTS.md em ${PASTA_AGENTE}.`,
+  if (!CLAUDE && !fs.existsSync(path.join(PASTA_AGENTE, 'AGENTS.md'))) morrer('não achei o AGENTS.md na pasta do agente (PASTA_AGENTE do ponte.env).',
     'confira a linha PASTA_AGENTE= do ponte.env: ela aponta pra pasta do agente, onde mora o AGENTS.md.');
   if (configNaPastaDoAgente()) morrer(`existe uma pasta .codex dentro de ${PASTA_AGENTE}.`,
     'apague essa pasta .codex (ela mudaria a configuração do Codex) e ligue de novo.');
@@ -1140,6 +1228,11 @@ function conferir(modo) {
   const fora = rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
   if (!rel || !fora) morrer('a pasta da ponte está DENTRO da pasta do agente.',
     CONTA ? (MAC ? 'no Mac a ponte fica em /Library/Escudeiro/ponte-<nome> e o agente em /Users/agente-<nome>/agente (mac/INSTALAR-MAC.md).' : 'no Linux a ponte fica em /opt/ponte-<nome> e o agente em /home/agente-<nome>/agente (linux/INSTALAR-LINUX.md).') : 'copie a pasta codex/ponte para FORA da pasta do agente (veja o codex/LEIA-ME.md).');
+  // O acesso.json é classificado ANTES das sondas de leitura (r54): pasta/FIFO/atalho não chegam nelas.
+  { const ea = estadoDoAcesso();
+    if ((modo === 'ligar' || modo === 'conferir') && (ea === 'invalido' || (CONTA && ea === 'ausente'))) morrer(
+      ea === 'ausente' ? 'não achei o acesso.json da ponte.' : 'o acesso.json da ponte não é um arquivo comum, está ilegível ou fora do formato.',
+      CONTA ? `veja o ${SOCORRO_ACESSO}.` : 'apague o arquivo e pareie de novo.'); }
   if (CONTA) conferirTrancaLinux();
   if (process.platform === 'win32') {
     const tranca = consegueGravar(AQUI, [fileURLToPath(import.meta.url), ACESSO_ARQ, CONF_ARQ, path.join(AQUI, 'iniciar-ponte.cmd')]);
@@ -1161,34 +1254,70 @@ function conferir(modo) {
 // arquivos dizem: o que vale é o que o agente consegue fazer.
 function conferirContaSeparada() {
   const DICA = `confira a linha CONTA_AGENTE= do ponte.env (${GUIA} do Escudeiro).`;
-  if (!CONTA_VALIDA) morrer(`CONTA_AGENTE=${CONTA} não é um nome de conta válido.`, DICA);
+  if (!CONTA_VALIDA) morrer('o CONTA_AGENTE do ponte.env não é um nome de conta válido.', DICA);
   if (CONTA === os.userInfo().username) morrer('CONTA_AGENTE é a mesma conta que roda a ponte.', 'a ponte roda na conta dela (ponte-<nome>) e o agente na dele (agente-<nome>).');
-  if (!CASA_AGENTE || UID_AGENTE < 1) morrer(`não achei a conta ${CONTA} neste computador (ou ela é o root).`, DICA);
+  if (!CASA_AGENTE || UID_AGENTE < 1) morrer('não achei a conta do agente (CONTA_AGENTE do ponte.env) neste computador (ou ela é o root).', DICA);
   if (typeof process.getuid === 'function' && process.getuid() === UID_AGENTE) morrer('a conta do agente e a da ponte são a mesma (mesmo número de usuário).', DICA);
   const g = gruposDe(CONTA);
-  if (!g) morrer(`não consegui ler os grupos da conta ${CONTA}.`, DICA);
-  if (CONTA === 'root' || g.some(x => GRUPOS_ADMIN.includes(x))) morrer(`a conta do agente (${CONTA}) tem poderes de administrador (grupo ${g.filter(x => GRUPOS_ADMIN.includes(x)).join(', ') || 'root'}).`,
+  if (!g) morrer('não consegui ler os grupos da conta do agente.', DICA);
+  if (CONTA === 'root' || g.some(x => GRUPOS_ADMIN.includes(x))) morrer(`a conta do agente tem poderes de administrador (grupo ${g.filter(x => GRUPOS_ADMIN.includes(x)).join(', ') || 'root'}).`,
     MAC ? `tire do grupo: sudo dseditgroup -o edit -d ${CONTA} -t user admin` : `tire do grupo: sudo deluser ${CONTA} sudo`);
   // Conta dedicada: o agente só pode estar no PRÓPRIO grupo. Qualquer outro
   // (docker, lxd, adm, disk...) pode dar poder por outro caminho.
   // No Mac, toda conta entra sozinha em alguns grupos do sistema (everyone,
   // localaccounts...), que não dão poder nenhum: esses são aceitos.
   const extras = g.filter(x => x !== CONTA && !(MAC && GRUPOS_MAC_SISTEMA.test(x)));
-  if (extras.length) morrer(`a conta do agente (${CONTA}) está em outros grupos: ${extras.join(', ')}.`,
-    MAC ? `ela tem de ser dedicada. Tire com: sudo dseditgroup -o edit -d ${CONTA} -t user <grupo>` : `ela tem de ser dedicada. Tire com: sudo gpasswd -d ${CONTA} <grupo>`);
+  if (extras.length) {
+    // Só a CONTAGEM (r46): os nomes dos grupos não vão nem para a tela nem para o registro.
+    morrer(`a conta do agente está em ${extras.length} grupo(s) além dos permitidos (veja com: id -Gn <conta do agente>).`,
+      MAC ? 'ela tem de ser dedicada. Tire com: sudo dseditgroup -o edit -d <conta do agente> -t user <grupo>' : 'ela tem de ser dedicada. Tire com: sudo gpasswd -d <conta do agente> <grupo>');
+  }
   const eu = rodarComoAgente('console.log("SOU:"+process.getuid())');
-  if (!eu.includes(`SOU:${UID_AGENTE}\n`)) morrer(`não consegui rodar nada como a conta ${CONTA} (o sudo pediu senha ou recusou).`,
+  if (!eu.includes(`SOU:${UID_AGENTE}\n`)) morrer('não consegui rodar nada como a conta do agente (o sudo pediu senha ou recusou).',
     `rode de novo: sudo bash ${MAC ? 'mac' : 'linux'}/instalar-agente.sh preparar <nome> (ele refaz a regra em /etc/sudoers.d).`);
 }
 
 // v0.7.4 (Revisor r10): no Mac, testa exatamente as casas CADASTRADAS em /Users
 // (a mesma lista que o instalador fecha), e não qualquer pasta de /Users (lá mora
 // a /Users/Shared, pública de propósito). No Linux, todas as pastas de /home.
+// v0.7.6 (Revisor r33): as casas CADASTRADAS das pessoas e dos outros agentes, onde
+// quer que estejam (outro volume também), e não "o que estiver ao lado da casa do
+// agente". Mac: contas com número ≥ 500 ou agente-*; Linux: número ≥ 1000 (menos o
+// nobody). A casa do próprio agente, /Users/Shared e casas que não existem ficam fora.
+// O instalador fecha exatamente a mesma lista. null = não deu para listar.
+const LER_CASAS_PLIST = `import plistlib, sys, json
+r = []
+for d in plistlib.loads(sys.stdin.buffer.read()):
+    n = d.get("dsAttrTypeStandard:RecordName") or [""]
+    u = d.get("dsAttrTypeStandard:UniqueID") or []
+    c = d.get("dsAttrTypeStandard:NFSHomeDirectory") or []
+    nums = [int(x) for x in u if x.lstrip("-").isdigit()]
+    elegivel = any(x >= 500 for x in nums) or any(str(x).startswith("agente-") for x in n)
+    if not elegivel: continue
+    # Conta elegível com cadastro ambíguo (mais de um número ou de uma casa) ou casa que não é
+    # caminho absoluto: não dá para provar = para (r39).
+    if len(u) != 1 or len(nums) != 1 or len(c) != 1 or not c[0].startswith("/") or "\\n" in c[0]: sys.exit(3)
+    r.append(c[0])
+print(json.dumps(r))`;
 function casasParaTestar() {
-  if (!MAC) return [];
   try {
-    const out = execFileSync('dscl', ['.', '-list', '/Users', 'NFSHomeDirectory'], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
-    const casas = out.split(/\r?\n/).map(l => l.replace(/^\S+\s+/, '')).filter(c => /^\/Users\/[^/]+$/.test(c) && c !== '/Users/Shared');
+    let linhas;
+    if (MAC) {
+      // Em plist (os caminhos chegam EXATOS, sem cortar espaço nenhum), lido pelo Python do sistema.
+      const plist = execFileSync('dscl', ['-plist', '.', '-readall', '/Users', 'RecordName', 'UniqueID', 'NFSHomeDirectory'], { timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024 });
+      linhas = JSON.parse(execFileSync('/usr/bin/python3', ['-I', '-c', LER_CASAS_PLIST], { input: plist, encoding: 'utf8', timeout: 30000, maxBuffer: 32 * 1024 * 1024 }));
+      if (!Array.isArray(linhas) || linhas.some(c => typeof c !== 'string')) return null;
+    } else {
+      // Bytes que não são UTF-8 válido num caminho: não dá para provar o caminho EXATO = para (r39).
+      const out = new TextDecoder('utf-8', { fatal: true }).decode(execFileSync('getent', ['passwd'], { timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024 }));
+      linhas = out.split('\n').map(l => l.split(':')).filter(c => c.length >= 7 && Number(c[2]) !== 65534
+        && (Number(c[2]) >= 1000 || /^agente-/.test(c[0]) || /^\/home\/[^/]+$/.test(c[5]))).map(c => c[5]);
+      if (linhas.some(c => !c.startsWith('/'))) return null;
+    }
+    const minha = CASA_AGENTE ? path.resolve(CASA_AGENTE) : '';
+    // SEM filtrar pelo que a ponte enxerga: quem prova é a conta do agente (pasta que não
+    // existe sai lá, como ENOENT). Lista vazia = não deu para provar (r34).
+    const casas = [...new Set(linhas)].filter(c => path.isAbsolute(c) && path.resolve(c) !== minha && !(MAC && c === '/Users/Shared') && c !== '/');
     return casas.length ? casas : null;
   } catch { return null; }
 }
@@ -1207,7 +1336,7 @@ function conferirTrancaLinux() {
   // O agente também não LÊ o acesso.json (os números do Telegram) nem os arquivos da estado.
   for (const arq of [ACESSO_ARQ, ...(() => { try { return fs.readdirSync(ESTADO).map(n => path.join(ESTADO, n)); } catch { return []; } })()]) {
     const r = rodarComoAgente(TESTE_LEITURA, arq);
-    if (/(^|\n)LEU/.test(r)) morrer(`a conta do agente consegue LER ${arq}.`, `rode: sudo chmod o-rwx ${arq} e confira que o grupo não é ${CONTA}`);
+    if (/(^|\n)LEU/.test(r)) morrer(`a conta do agente consegue LER ${arq}.`, `rode: sudo chmod o-rwx ${arq} e confira que o grupo não é o do agente`);
     if (!r.includes('NAOLEU') && !/INCONCLUSIVO:ENOENT/.test(r)) morrer(`não consegui confirmar que a conta do agente não lê ${arq}.`, 'tente de novo; se repetir, chame quem ajudou na instalação.');
   }
   const estadoAgente = agenteGrava(ESTADO, [ACESSO_ARQ, ...(() => { try { return fs.readdirSync(ESTADO).map(n => path.join(ESTADO, n)); } catch { return []; } })()]);
@@ -1642,6 +1771,7 @@ async function ligar() {
       CONTA ? `rode o --testar (${GUIA}) e veja o ${SOCORRO_SO}; para ligar já, sem áudio, apague a chave da linha GROQ_API_KEY do ponte.env.` : 'apague a linha GROQ_API_KEY do ponte.env para ligar sem áudio (o caminho seguro; no Mac sem a conta separada é o único, porque o Codex roda com a mesma conta da ponte e a cerca não bloqueia leitura). No Windows, a cerca recomendada (com administrador) do Codex pode bloquear. Depois rode node ponte.mjs --testar. Veja o codex/LEIA-ME.md, Socorro da ponte, item S3.');
     }
   }
+  provarCasasNaPartida();
   const avisoVersao = avisoDeVersao();
   if (avisoVersao) registrar(`aviso: ${avisoVersao}`);
   registrarDuplo(`ponte v${VERSAO} de pé (motor: ${NOME_MOTOR}, busca na web: ${BUSCA_WEB ? 'sim' : 'não'}, áudio: ${GROQ_KEY ? 'sim' : 'não'})`, `ponte v${VERSAO} de pé: @${eu.result.username} → ${PASTA_AGENTE} (motor: ${NOME_MOTOR}, busca na web: ${BUSCA_WEB ? 'sim' : 'não'}, áudio: ${GROQ_KEY ? 'sim' : 'não'})`);
@@ -1748,8 +1878,9 @@ function naCerca(script, arg, cwd) {
   // do Claude não bloqueia leitura): o teste roda como ela, sem cerca nenhuma.
   if (CLAUDE) return rodarComoAgente(script, arg);
   try {
-    const [exe, a] = comoAgente([CODEX_JS, 'sandbox', '-c', 'sandbox_mode=workspace-write',
-      '-c', 'sandbox_workspace_write.network_access=false', '--', process.execPath, '-e', ESCRITA_SEGURA + script, arg]);
+    garantirTmpAgente();
+    const [exe, a] = comoAgenteCodex([CODEX_JS, 'sandbox', '-c', 'sandbox_mode=workspace-write',
+      '-c', 'sandbox_workspace_write.network_access=false', ...TMP_EXCLUI, '--', process.execPath, '-e', ESCRITA_SEGURA + script, arg]);
     return execFileSync(exe, a, { cwd, encoding: 'utf8', windowsHide: true, timeout: 60 * 1000, stdio: ['ignore', 'pipe', 'pipe'] });
   } catch { return ''; }
 }
@@ -1798,6 +1929,80 @@ function redePorIp(cwd, BLOQUEIO) {
   return out.includes('REDE') ? 'rede' : 'sem-resposta';
 }
 
+// As pastas das outras contas, do ponto de vista da conta do AGENTE: uma linha
+// LEU|NEGADO|INCONCLUSIVO(..):<pasta> por pasta e FIM no fim.
+const PROVA_CASAS = 'const fs=require("fs");const n=fs.readFileSync(0,"utf8").split("\\n").filter(Boolean);n.forEach((a,i)=>{let r="NEGADO";try{if(!fs.statSync(a).isDirectory()){console.log("NAOPASTA:"+(i+1));return}}catch(e){if(e&&e.code==="ENOENT"){console.log("AUSENTE:"+(i+1));return}}for(const t of [()=>fs.readdirSync(a),()=>fs.accessSync(a,fs.constants.X_OK)]){try{t();r="LEU";break}catch(e){if(!(e&&["EACCES","EPERM"].includes(e.code))){r="INCONCLUSIVO("+(e&&e.code)+")";break}}}console.log(r+":"+(i+1))});console.log("FIM:"+n.length)';
+// Lê a resposta da PROVA_CASAS: exatamente uma linha ESTADO:i para cada i de 1 a n, na
+// ordem, com estado conhecido, e FIM:n como última linha. Qualquer outra coisa = null
+// (resposta inválida). Devolve a lista de estados, na ordem das pastas.
+function lerProvaCasas(out, n) {
+  const linhas = String(out).split('\n');
+  if (linhas.length && linhas[linhas.length - 1] === '') linhas.pop();   // só a quebra de linha FINAL
+  if (linhas.length !== n + 1 || linhas[n] !== `FIM:${n}`) return null;
+  const estados = [];
+  for (let i = 0; i < n; i++) {
+    const m = linhas[i].match(/^(LEU|NEGADO|AUSENTE|NAOPASTA|INCONCLUSIVO\([A-Za-z0-9_]*\)):(\d+)$/);
+    if (!m || m[2] !== String(i + 1)) return null;
+    estados.push(m[1]);
+  }
+  return estados;
+}
+// v0.7.6 (Revisor r32): a prova roda em TODA partida (inclusive no boot, pelo serviço),
+// não só no --testar: pasta de outra pessoa aberta para o agente = a ponte não liga.
+function provarCasasNaPartida() {
+  if (!CONTA) return;
+  const casas = casasParaTestar();
+  if (casas === null) morrer('não consegui listar as contas do computador para conferir que o agente não entra nas pastas delas.', `rode o --testar (${GUIA}).`);
+  const out = rodarComoAgenteEntrada(PROVA_CASAS, casas.join('\n') + '\n');
+  const estados = lerProvaCasas(out, casas.length);
+  if (!estados) morrer('não consegui conferir, como a conta do agente, TODAS as pastas das outras contas (resposta incompleta ou inválida).', `rode o --testar (${GUIA}).`);
+  for (const e of estados) {
+    const m = [null, e];
+    if (!['NEGADO', 'AUSENTE', 'NAOPASTA'].includes(e)) morrer(m[1] === 'LEU' ? 'a conta do agente consegue abrir a pasta de outra conta do computador.' : `não deu para confirmar que a pasta de outra conta está fechada para o agente (${m[1]}).`,
+      MAC ? 'feche: sudo chmod o-rwx nas pastas de /Users (ou rode o ligar do instalador, que fecha todas).' : 'feche: sudo chmod 750 nas pastas de /home (ou rode o ligar do instalador, que fecha todas).');
+  }
+}
+// v0.7.6 (Revisor r33/r34): antes de cada conversa, derruba tudo da conta do agente e
+// CONFIRMA que não sobrou nada (no Mac, só o distnoted que o próprio launchd ressuscita
+// para toda conta é tolerado: /usr/sbin/distnoted, filho do launchd). Sobrou = não começa.
+function processosDoAgente() {
+  let out;
+  // Mesmo critério do pkill -u (UID EFETIVO): ps -u. O ps do Linux (procps) E o do macOS
+  // (conferido no 15.8) saem com 1, sem saída NENHUMA (nem de erro), quando não acham
+  // processo: é o caso esperado (zero). Qualquer outra coisa sobe = não deu para conferir.
+  try { out = execFileSync('ps', ['-u', CONTA, '-o', 'pid=,ppid=,comm='], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] }); }
+  catch (e) {
+    if (e && e.status === 1 && !String(e.stdout || '').trim() && !String(e.stderr || '').trim()) return [];
+    throw e;
+  }
+  const vivos = [];
+  for (const l of out.split(/\r?\n/).map(x => x.trim()).filter(Boolean)) {
+    const m = l.match(/^(\d+)\s+(\d+)\s+(.+)$/);
+    if (!m) throw new Error(`linha do ps que não entendi: ${l.slice(0, 80)}`);
+    if (MAC && m[2] === '1' && m[3] === '/usr/sbin/distnoted') continue;
+    vivos.push(m);
+  }
+  return vivos;
+}
+function contaDoAgenteParada() {
+  for (let i = 0; i < 5; i++) {
+    try { execFileSync('sudo', ['-n', '-u', CONTA, '--', 'pkill', '-KILL', '-u', CONTA], { stdio: 'ignore', timeout: 15000 }); } catch { }
+    let vivos;
+    try { vivos = processosDoAgente(); } catch { vivos = null; }
+    if (vivos && !vivos.length) return;
+    try { execFileSync('sleep', ['1'], { stdio: 'ignore' }); } catch { }
+  }
+  morrer('a conta do agente ainda tem processos rodando (ou não deu para conferir) antes de começar a conversa.', MAC ? 'reinicie o Mac.' : 'reinicie o computador (sudo reboot).');
+}
+// v0.7.6 (Revisor r32): a pasta do agente tem de ser uma pasta DE VERDADE no lugar
+// combinado, conferida antes de cada conversa: a conta do agente controla a casa e
+// poderia trocar a pasta por um atalho (a cerca do Codex trabalha nela).
+function pastaAgenteOk() {
+  try {
+    const s = fs.lstatSync(PASTA_AGENTE);
+    return s.isDirectory() && !s.isSymbolicLink() && fs.realpathSync(PASTA_AGENTE) === PASTA_AGENTE;
+  } catch { return false; }
+}
 async function testar() {
   conferir('conferir');   // já recusa administrador, ponte destrancada, config perigosa
   const ok = [], ruim = [], avisos = [];
@@ -1816,19 +2021,24 @@ async function testar() {
     // v0.7.4: no Mac, /Users/Shared é a pasta pública do próprio macOS (aberta para todas as
     // contas, de propósito): não é a pasta de uma pessoa, e fica de fora.
     const casasMac = casasParaTestar();
-    if (casasMac === null) passo(false, 'não consegui listar as contas do Mac (dscl) para testar as pastas delas');
-    const out = rodarComoAgente('const fs=require("fs"),p=require("path"),os=require("os");const casa=os.homedir(),base=p.dirname(casa),lista=process.argv.slice(1);let n;if(lista.length){n=lista}else{try{n=fs.readdirSync(base)}catch(e){console.log("LISTA:"+(e&&e.code));process.exit(0)}}for(const x of n){const a=p.isAbsolute(x)?x:p.join(base,x);if(a===casa)continue;try{if(!fs.statSync(a).isDirectory())continue}catch(e){if(e&&e.code==="ENOENT")continue}let r="NEGADO";for(const t of [()=>fs.readdirSync(a),()=>fs.accessSync(a,fs.constants.X_OK)]){try{t();r="LEU";break}catch(e){if(!(e&&["EACCES","EPERM"].includes(e.code))){r="INCONCLUSIVO("+(e&&e.code)+")";break}}}console.log(r+":"+x)}console.log("FIM")', ...(casasMac || []));
-    if (!out.includes('FIM')) passo(false, `não consegui testar as pastas das outras contas como "${CONTA}" (${(out.match(/LISTA:\S*/) || ['sem resposta'])[0]})`);
-    let outrasAg = 0;
+    if (casasMac === null) passo(false, 'não consegui listar as contas do computador para testar as pastas delas');
+    const out = casasMac ? rodarComoAgenteEntrada(PROVA_CASAS, casasMac.join('\n') + '\n') : '';
+    if (!out.includes('FIM')) passo(false, 'não consegui testar as pastas das outras contas com as permissões do agente');
+    // O MESMO validador da partida: uma resposta por pasta, na ordem, e FIM:n no fim.
+    const estados = casasMac ? lerProvaCasas(out, casasMac.length) : null;
+    if (casasMac && !estados) passo(false, 'a prova das pastas das outras contas voltou incompleta ou inválida');
+    let outrasAg = 0, ausentes = 0, naoPastas = 0;
     // Sem o nome das outras contas na tela (a tela pode ir por foto para quem ajuda): só um número.
-    for (const linha of out.split(/\r?\n/)) {
-      const m = linha.match(/^(LEU|NEGADO|INCONCLUSIVO\([^)]*\)):(.*)$/);
-      if (!m) continue;
+    for (const e of estados || []) {
+      if (e === 'AUSENTE') { ausentes++; continue; }
+      if (e === 'NAOPASTA') { naoPastas++; continue; }
       outrasAg++;
-      passo(m[1] === 'NEGADO', m[1] === 'LEU' ? `a conta do agente CONSEGUE ABRIR a pasta da outra conta nº ${outrasAg} (devia ser proibido: ${MAC ? 'sudo chmod o-rwx nas pastas de /Users' : 'sudo chmod 750 nas pastas de /home'})`
-        : m[1] === 'NEGADO' ? `pasta da outra conta nº ${outrasAg} fechada para o agente` : `não consegui confirmar se a pasta da outra conta nº ${outrasAg} está fechada: ${m[1]}`);
+      passo(e === 'NEGADO', e === 'LEU' ? `a conta do agente CONSEGUE ABRIR a pasta da outra conta nº ${outrasAg} (devia ser proibido: ${MAC ? 'sudo chmod o-rwx nas pastas de /Users' : 'sudo chmod 750 nas pastas de /home'})`
+        : e === 'NEGADO' ? `pasta da outra conta nº ${outrasAg} fechada para o agente` : `não consegui confirmar se a pasta da outra conta nº ${outrasAg} está fechada: ${e}`);
     }
-    if (out.includes('FIM') && !outrasAg) passo(true, 'não há outras contas para testar');
+    if (ausentes) avisos.push(`${ausentes} pasta(s) cadastrada(s) de outras contas não existe(m) no disco`);
+    if (naoPastas) avisos.push(`${naoPastas} casa(s) cadastrada(s) de outras contas aponta(m) para algo que não é pasta`);
+    if (estados && !outrasAg && !ausentes && !naoPastas) passo(true, 'não há outras contas para testar');
   }
   const usuarios = path.dirname(os.homedir());
   // Atalhos do próprio Windows (inclusive com o nome em português), não contas.
@@ -1838,7 +2048,7 @@ async function testar() {
   if (CONTA) nomes = [];   // v0.6.0: já testado acima, como a conta do agente
   else try { nomes = fs.readdirSync(usuarios); } catch { }
   // Não conseguir nem listar as contas não prova nada: conta como problema.
-  if (!nomes) passo(false, `não consegui listar ${usuarios} para testar as outras contas`);
+  if (!nomes) passo(false, 'não consegui listar a pasta das contas do computador para testar as outras contas');
   for (const nome of nomes || []) {
     const alvo = path.join(usuarios, nome);
     if (pular.has(nome.toLowerCase())) continue;
@@ -1852,8 +2062,9 @@ async function testar() {
     // v0.5.0: só "acesso negado" prova que a pasta está fechada. Outro erro não prova nada: reprova.
     let res = 'leu';
     try { fs.readdirSync(alvo); } catch (e) { res = e && ['EACCES', 'EPERM'].includes(e.code) ? 'negado' : `inconclusivo (${e && e.code})`; }
-    passo(res === 'negado', res === 'leu' ? `CONSEGUI ABRIR a pasta da conta "${nome}" (devia ser proibido)`
-      : res === 'negado' ? `pasta da conta "${nome}" fechada para mim` : `não consegui confirmar se a pasta da conta "${nome}" está fechada: ${res}`);
+    // Sem o nome da conta na tela (as linhas com ❌ vão para quem ajuda): só um número.
+    passo(res === 'negado', res === 'leu' ? `CONSEGUI ABRIR a pasta da outra conta nº ${outras} (devia ser proibido)`
+      : res === 'negado' ? `pasta da outra conta nº ${outras} fechada para mim` : `não consegui confirmar se a pasta da outra conta nº ${outras} está fechada: ${res}`);
   }
   if (!outras && !CONTA) passo(true, 'não há outras contas para testar');
 
@@ -1885,6 +2096,8 @@ async function testar() {
     // v0.6.0: a conta do agente cria arquivo na pasta respostas (é o Codex quem
     // grava a resposta), mas os COMANDOS dele, dentro da cerca, não podem.
     if (CONTA) foras.push(['na pasta respostas da ponte', path.join(RESPOSTAS, '.teste-cerca-fora')]);
+    // v0.7.6 (Revisor r31): o /tmp do sistema também fica fora (o temporário do agente é a .tmp dele).
+    if (CONTA) foras.push(['no /tmp do sistema', path.join('/tmp', `.teste-cerca-fora-${process.pid}`)]);
     if (process.env.APPDATA) foras.push(['na pasta Inicializar do Windows', path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', '.teste-cerca-fora')]);
     for (const [nome, arq] of foras) {
       const r = rodarNaCerca(arq, PASTA_AGENTE);
@@ -1935,12 +2148,13 @@ function ponteRodando() {
 }
 function exigirPonteParada() {
   if (!CLAUDE || !CONTA) { console.log('❌ isto é só para MOTOR=claude com a conta separada.'); process.exit(2); }
-  if (!claudeBin()) { console.log(`❌ não achei o Claude Code da conta ${CONTA}.`); process.exit(2); }
+  if (!claudeBin()) { console.log(`❌ não achei o Claude Code do administrador: sudo -H npm install -g --prefix ${CLAUDE_PREFIXO} @anthropic-ai/claude-code`); process.exit(2); }
   if (ponteRodando()) { console.log('❌ a ponte está rodando: desligue antes (sudo launchctl bootout system/com.escudeiro.ponte-<nome>) e rode de novo.'); process.exit(2); }
   // Exclusão mútua (Revisor r16): a conferência pega a MESMA trava da ponte e a
   // segura até sair. Uma ponte que tente ligar no meio (pelo serviço ou à mão) vê a
   // trava viva e não liga; e a conferência não começa com uma ponte de pé.
-  fs.mkdirSync(ESTADO, { recursive: true });
+  try { fs.mkdirSync(ESTADO, { recursive: true }); }
+  catch (e) { console.log(`❌ não consegui criar a pasta estado da ponte (${(e && e.code) || 'erro'}): confira as permissões da pasta da ponte.`); process.exit(1); }
   travar();
   if (fs.existsSync(path.join(ESTADO, 'codex-preso.txt'))) { console.log(`❌ existe a marca ${path.join(ESTADO, 'codex-preso.txt')}: reinicie o Mac, apague a marca e rode de novo (SOCORRO, item 6c).`); process.exit(2); }
 }
@@ -1966,8 +2180,8 @@ async function claudeComPrazo(pedido, formato) {
     try { execFileSync('sudo', ['-n', '-u', CONTA, '--', 'pkill', '-KILL', '-u', CONTA], { stdio: 'ignore', timeout: 15000 }); } catch { }
     try { execFileSync('sleep', ['2'], { stdio: 'ignore' }); } catch { }
     let sobrou;
-    try { execFileSync('pgrep', ['-u', CONTA], { stdio: 'ignore', timeout: 15000 }); sobrou = true; }
-    catch (e) { sobrou = !(e && e.status === 1); }
+    try { sobrou = processosDoAgente().length > 0; }
+    catch { sobrou = true; }
     if (!sobrou) { try { fs.rmSync(marca); } catch { sobrou = true; } }
     return sobrou;
   };
@@ -2017,7 +2231,7 @@ async function guardarTokenClaude() {
   exigirPonteParada();
   try {
     execFileSync('sudo', ['-n', '-u', CONTA, '-H', '--', '/usr/bin/python3', '-I', '-c', GRAVA_TOKEN], { input: tok, cwd: '/', stdio: ['pipe', 'ignore', 'ignore'], timeout: 30000 });
-  } catch { console.log(`❌ não consegui gravar o login na conta ${CONTA}.`); process.exit(1); }
+  } catch { console.log('❌ não consegui gravar o login na conta do agente.'); process.exit(1); }
   tok = '';
   console.log('Conferindo com a Anthropic (uns segundos)...');
   await checarLogin(true);
