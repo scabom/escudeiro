@@ -925,7 +925,7 @@ const MEMORIA_MAX = 16000;
 // ponte.env, por exemplo). Por isso só lê o caderninho se ele for um arquivo comum, de verdade, dentro
 // da pasta do agente: nada de atalho (link simbólico, junção) nem de arquivo com dois nomes (hard link),
 // que poderiam apontar para o token. E lê só o começo: arquivo enorme não trava a máquina.
-function lerMemoria() {
+function lerMemoria(sincronizar = false, resumo = false) {
   const arq = path.join(PASTA_AGENTE, 'working-memory.md');
   let fd;
   try {
@@ -939,9 +939,24 @@ function lerMemoria() {
     // v0.6.0: com a conta separada, o caderninho tem que ser da conta do agente.
     if (CONTA && aberto.uid !== UID_AGENTE) return { erro: 'o arquivo não é da conta do agente' };
     if (aberto.nlink > 1) return { erro: 'o arquivo tem mais de um nome (hard link)' };
+    // 0.9.1 (salvar e limpar): leva o caderninho para o DISCO antes de a sessão ser apagada; falha = erro (não limpa)
+    if (sincronizar) { fs.fsyncSync(fd); sincronizarPasta(PASTA_AGENTE); }
     const buf = Buffer.alloc(Math.min(aberto.size, MEMORIA_MAX * 4));
     const lidos = fs.readSync(fd, buf, 0, buf.length, 0);
-    return { txt: new TextDecoder('utf-8').decode(buf.subarray(0, lidos)), cortado: aberto.size > buf.length };
+    let sha, temConteudo = false;
+    if (resumo) {   // 0.9.1: resumo do ARQUIVO INTEIRO (em blocos), e se há algo além de espaço em QUALQUER parte dele
+      // "em branco" = nada sobrevive ao trim() (inclui espaços Unicode); decodificação INCREMENTAL, então um caractere
+      // que cruza a fronteira entre blocos é lido inteiro
+      const h = createHash('sha256'), bloco = Buffer.alloc(1 << 16), dec = new TextDecoder('utf-8');
+      for (let pos = 0, n; (n = fs.readSync(fd, bloco, 0, bloco.length, pos)) > 0; pos += n) {
+        const parte = bloco.subarray(0, n);
+        h.update(parte);
+        if (!temConteudo && dec.decode(parte, { stream: true }).trim()) temConteudo = true;
+      }
+      if (!temConteudo && dec.decode().trim()) temConteudo = true;
+      sha = h.digest('hex');
+    }
+    return { txt: new TextDecoder('utf-8').decode(buf.subarray(0, lidos)), cortado: aberto.size > buf.length, existe: true, sha, vazio: resumo ? !temConteudo : !new TextDecoder('utf-8').decode(buf.subarray(0, lidos)).trim() };
   } catch (e) {
     return e && e.code === 'ENOENT' ? { txt: '' } : { erro: 'não consegui ler' };
   } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch { } }
@@ -974,8 +989,9 @@ function comMemoria(pergunta, marca) {
 // UMA CONVERSA SÓ, PELO NÚMERO: o Codex tem `resume --last`, mas "a última"
 // seria qualquer uma, inclusive um teste rodado à mão. A ponte guarda o número
 // da conversa que ela abriu e retoma sempre essa.
-async function pensar(pergunta, imagens, marca) {
-  let sessao = lerTexto(SESSAO_ARQ).trim();
+// sessaoFixa (0.9.1, salvar e limpar): a conversa já lida e conferida pelo chamador; o motor usa ESSA, sem reler.
+async function pensar(pergunta, imagens, marca, sessaoFixa) {
+  let sessao = sessaoFixa !== undefined ? sessaoFixa : lerTexto(SESSAO_ARQ).trim();
   if (UUID.test(sessao)) {
     const r = await rodarCodex(sessao, pergunta, imagens);
     // Conversa sumiu (apagada, corrompida)? A ponte NÃO repete o pedido
@@ -1805,6 +1821,7 @@ function encerrarTurno(id, dados) {   // grava a fase final e tira a marca "aber
 function turnoValido(d, id) {
   if (!d || typeof d !== 'object' || d.formato !== FORMATO_TURNO || d.id !== id || !FASES.has(d.fase)) return false;
   if (d.nova !== undefined && d.nova !== true) return false;
+  if (d.salvar !== undefined && !(d.salvar === true && d.nova === undefined)) return false;
   if (!Number.isFinite(d.quando)) return false;
   if (d.fase === 'aceito') return true;
   if (d.entregaAviso !== undefined && !(typeof d.entregaAviso === 'string' && HEX16.test(d.entregaAviso))) return false;
@@ -1869,11 +1886,13 @@ function quarentena(nomeMsg) {   // oculto (começa com ".") e fora do padrão: 
 }
 
 // Esquema completo: id = o do nome; texto string (ou ausente); nova = true só no botão "/nova" (comando separado
-// do texto); anexos ausente ou lista de até 10 objetos {arq: "<base>.a<i>", nome: string?}.
+// do texto); salvar = true só junto com nova (botão "salvar e limpar memória de contexto", 0.9.1); anexos ausente ou
+// lista de até 10 objetos {arq: "<base>.a<i>", nome: string?}.
 function mensagemValida(d, idDoNome, nomeMsg) {
   if (!d || typeof d !== 'object' || Array.isArray(d) || d.id !== idDoNome) return false;
   if (d.texto !== undefined && typeof d.texto !== 'string') return false;
   if (d.nova !== undefined && d.nova !== true) return false;
+  if (d.salvar !== undefined && !(d.salvar === true && d.nova === true)) return false;
   if (d.anexos !== undefined) {
     const base = nomeMsg.slice(0, -'.json'.length);
     if (!Array.isArray(d.anexos) || d.anexos.length > 10) return false;
@@ -2104,7 +2123,9 @@ function recuperarTurnos() {
         publicarTurno(fim);
       } else if (d.fase === 'aceito') {
         const aviso = { ...d, fase: 'respondido', entrega: randomBytes(8).toString('hex'), publicacoes: 0, resposta: { tipo: 'erro',
-          texto: '⚠️ Fui interrompida no meio desta mensagem e não sei se terminei o que você pediu. Confere antes de pedir de novo.' } };
+          texto: d.salvar === true
+            ? '⚠️ Fui interrompida no meio do "salvar e limpar memória de contexto": não sei se salvei no caderninho nem se a memória de contexto foi limpa. Confere o caderninho e, se quiser, peça de novo.'
+            : '⚠️ Fui interrompida no meio desta mensagem e não sei se terminei o que você pediu. Confere antes de pedir de novo.' } };
         gravarTurno(id, aviso);
         registrar('painel: turno interrompido avisado à dona');
         publicarTurno(aviso);
@@ -2191,6 +2212,93 @@ async function processarPainel() {
   catch (e) { registrar(`painel: erro inesperado na caixa (${e.code || e.message}); sigo na próxima volta`); }
 }
 
+// "Salvar e limpar memória de contexto" (0.9.1). O agente recebe o pedido de salvar com um código novo deste turno e
+// só confirma escrevendo a linha "SALVO <código>". Sem essa linha (falhou, explicou que não conseguiu, motor caiu),
+// a sessão NÃO é apagada: o pior caso é não limpar, nunca limpar sem ter salvo. A linha do código sai do texto.
+async function salvarELimparContexto(id, msg) {
+  if (configNaPastaDoAgente()) {
+    registrar('RECUSADO: apareceu uma pasta .codex na pasta do agente');
+    return { tipo: 'erro', texto: '⚠️ Apareceu uma pasta ".codex" dentro da minha pasta. Por segurança não fiz nada (a memória de contexto NÃO foi limpa).' };
+  }
+  const codigo = randomBytes(4).toString('hex');
+  // 0.9.2: o pedido exige os detalhes necessários para retomar a conversa, não só o assunto (salvar = levar ao
+  // caderninho o que foi conversado; um resumo só do tema perde o que a dona precisaria depois).
+  const pedidoSalvar = 'A dona pediu "salvar e limpar memória de contexto". Depois da limpeza você só vai lembrar do que ' +
+    'estiver no seu caderninho (working-memory.md). Anote AGORA nele o que estávamos conversando com os detalhes ' +
+    'necessários para retomar a conversa, não só o assunto: frases e números combinados, decisões, o que a dona pediu ' +
+    'e o que ficou em aberto. Não deixe de fora um detalhe combinado por achar que é teste ou que não importa. ' +
+    'NUNCA anote senhas, chaves ou códigos de acesso, números de documentos, dados bancários, dados sensíveis de ' +
+    'outras pessoas que não sejam necessários, nem o que a dona pediu para não guardar. ' +
+    `Depois de gravar de verdade, termine a resposta com uma linha contendo exatamente: SALVO ${codigo}\n` +
+    'Se não conseguir gravar, NÃO escreva essa linha: explique o que aconteceu (aí a memória de contexto não é limpa).';
+  const pedido = await montarPergunta([{ ...msg, text: pedidoSalvar }], 'painel do Escudeiro');
+  registrarDuplo('→ salvar e limpar memória de contexto (painel)', `→ salvar e limpar pelo painel (${pedido.pergunta.length} caracteres)`);
+  // A conversa ATIVA é lida e conferida ANTES do motor: é ela que vai para a cópia recuperável. Falha de leitura = não
+  // segue (o motor abriria outra conversa e a cópia apontaria para a errada).
+  let sessaoAtiva = '';
+  try { sessaoAtiva = fs.readFileSync(SESSAO_ARQ, 'utf8').trim(); }
+  catch (e) {
+    if (e.code !== 'ENOENT') {
+      registrar(`painel: não consegui ler a conversa ativa (${e.code || e.message}); salvar e limpar não rodou`);
+      return { tipo: 'erro', texto: '⚠️ Não consegui ler a conversa atual agora, então não fiz nada (a memória de contexto NÃO foi limpa). Tenta de novo daqui a pouco.' };
+    }
+  }
+  if (!sessaoAtiva) {   // nada na memória de contexto: não há o que salvar nem limpar (e o motor não roda)
+    registrar('painel: salvar e limpar sem conversa ativa; nada a fazer');
+    return { tipo: 'resposta', texto: '🧹 A memória de contexto já estava limpa (não havia conversa ativa), então não precisei salvar nada.' };
+  }
+  if (!UUID.test(sessaoAtiva)) {
+    registrar('painel: conversa ativa com identificador inesperado; salvar e limpar não rodou');
+    return { tipo: 'erro', texto: '⚠️ O registro da conversa atual está estranho, então não fiz nada (a memória de contexto NÃO foi limpa).' };
+  }
+  // Prova que NÃO depende da palavra do agente: o CONTEÚDO do caderninho precisa ter mudado durante este turno.
+  const antes = lerMemoria(false, true);
+  const inicio = Date.now();
+  const res = await pensar(pedido.pergunta, pedido.imagens, pedido.marca, sessaoAtiva);
+  pontoDeQueda('pensou');
+  const seg = Math.round((Date.now() - inicio) / 1000);
+  if (res.perdeuFio || res.codigo !== 0 || !res.resposta) {
+    registrarSo(`${NOME_MOTOR.toLowerCase()} falhou no salvar e limpar (código ${res.codigo}, ${seg} s)`);
+    return { tipo: 'erro', texto: '⚠️ Não consegui salvar no caderninho agora, então NÃO limpei a memória de contexto. O erro ficou no registro da ponte.' };
+  }
+  const linhaCodigo = new RegExp(`^[ \\t*_\`]*SALVO[ \\t]+${codigo}[ \\t*_\`.]*$`, 'm');
+  let texto = semToken(res.resposta).replace(MARCA_ENVIO, '');
+  const confirmou = linhaCodigo.test(texto);
+  texto = texto.replace(new RegExp(linhaCodigo.source, 'gm'), '').replace(/\n{3,}/g, '\n\n').trim();
+  if (!confirmou) {
+    registrar(`painel: salvar e limpar sem a confirmação do agente (${seg} s); memória de contexto mantida`);
+    return { tipo: 'erro', texto: `${texto ? texto + '\n\n' : ''}⚠️ Não recebi a confirmação de que salvei no caderninho, então NÃO limpei a memória de contexto.` };
+  }
+  const depois = lerMemoria(true, true);
+  const mudou = !antes.erro && !depois.erro && depois.existe === true && !depois.vazio && antes.sha !== depois.sha;
+  if (!mudou) {
+    registrar(`painel: salvar e limpar com confirmação, mas o caderninho não mudou (${antes.erro || depois.erro || 'igual'}); memória de contexto mantida`);
+    return { tipo: 'erro', texto: `${texto ? texto + '\n\n' : ''}⚠️ O caderninho não mudou neste turno, então NÃO limpei a memória de contexto.` };
+  }
+  pontoDeQueda('salvou');
+  // Cópia RECUPERÁVEL antes de limpar (não depende do agente): o identificador da conversa antiga vai para
+  // estado/sessoes-limpas/<id>.txt, gravado e sincronizado. Sem conseguir guardar, NÃO limpa.
+  try {
+    const sessao = sessaoAtiva;
+    {
+      const pasta = path.join(ESTADO, 'sessoes-limpas');
+      fs.mkdirSync(pasta, { recursive: true, mode: 0o700 });
+      const tmp = gravarTemporario(pasta, `sessao-${id}`, sessao, 0o600);
+      fs.renameSync(tmp, path.join(pasta, `${id}.txt`));
+      sincronizarPasta(pasta); sincronizarPasta(ESTADO);
+    }
+  } catch (e) {
+    registrar(`painel: não consegui guardar a cópia da conversa antiga (${e.code || e.message}); memória de contexto mantida`);
+    return { tipo: 'erro', texto: `${texto ? texto + '\n\n' : ''}⚠️ Não consegui guardar a cópia da conversa antiga, então NÃO limpei a memória de contexto.` };
+  }
+  pontoDeQueda('copiou');
+  fs.rmSync(SESSAO_ARQ, { force: true });
+  sincronizarPasta(ESTADO);   // a sessão apagada fica apagada mesmo com corte de energia
+  registrar(`memória de contexto limpa a pedido da dona, depois de salvar (painel, ${seg} s; cópia da conversa antiga em sessoes-limpas/${id}.txt)`);
+  return { tipo: 'resposta', texto: `${texto ? texto + '\n\n' : ''}🧹 Memória de contexto limpa. O caderninho foi atualizado neste turno` +
+    ' e a conversa antiga ficou guardada (dá para retomar se precisar).' };
+}
+
 async function processarPainelUmaVez() {
   if (!recuperarTurnos()) return;   // turno aberto pendente (diário ilegível, /nova inacabado): a fila espera
   limparEntrada();
@@ -2222,7 +2330,13 @@ async function processarPainelUmaVez() {
   const id = item.id;
   // 1) ACEITA no diário (daqui em diante nunca roda de novo), 2) "recebido", 3) só então tira da caixa.
   pontoDeQueda('antes-de-aceitar');
-  try { aceitarTurno(id, { fase: 'aceito', quando: item.quando, ...(item.dados.nova === true && !lidos.recusa ? { nova: true } : {}) }); }
+  // "salvar e limpar" é aceito SEM a marca nova: se a ponte cair no meio, a recuperação NÃO conclui limpando (só avisa
+  // que não sabe se terminou). O /nova simples continua sendo concluído na volta.
+  const salvarELimpar = item.dados.nova === true && item.dados.salvar === true && !lidos.recusa;
+  try {
+    aceitarTurno(id, { fase: 'aceito', quando: item.quando,
+      ...(salvarELimpar ? { salvar: true } : (item.dados.nova === true && !lidos.recusa ? { nova: true } : {})) });
+  }
   catch (e) {
     if (e.code === 'EEXIST') { registrar('painel: a mensagem já tinha sido aceita (outra volta/ponte); não rodo de novo'); return; }
     throw e;
@@ -2237,6 +2351,10 @@ async function processarPainelUmaVez() {
   if (lidos.recusa) {
     registrar(`painel: mensagem recusada sem rodar (${lidos.recusa})`);
     resposta = { tipo: 'erro', texto: `⚠️ Não fiz nada com esta mensagem: ${lidos.recusa}. Manda de novo, por favor.` };
+  } else if (salvarELimpar) {
+    // UM turno só: pede para o agente salvar no caderninho e, SÓ se ele confirmar com o código deste turno, apaga a
+    // sessão. Nada da fila (painel ou Telegram) roda no meio: a ponte processa uma coisa por vez.
+    resposta = await salvarELimparContexto(id, msg);
   } else if (item.dados.nova === true) {
     fs.rmSync(SESSAO_ARQ, { force: true });
     sincronizarPasta(ESTADO);   // a sessão apagada fica apagada mesmo com corte de energia
