@@ -145,7 +145,7 @@ function lerTexto(arq, padrao = '') {
 
 function lerEnv(arq) {
   const conhecidas = new Set(['TELEGRAM_BOT_TOKEN', 'PASTA_AGENTE', 'NOME_AGENTE', 'AVISO', 'REACAO', 'GROQ_API_KEY', 'GROQ_API',
-    'BUSCA_WEB', 'LIMITE_MINUTOS', 'TELEGRAM_API', 'CODEX_JS', 'CONTA_AGENTE', 'PASTA_ENTRADA', 'MOTOR', 'CLAUDE_BIN', 'MODELO_CLAUDE']);
+    'BUSCA_WEB', 'LIMITE_MINUTOS', 'TELEGRAM_API', 'CODEX_JS', 'CONTA_AGENTE', 'PASTA_ENTRADA', 'MOTOR', 'CLAUDE_BIN', 'MODELO_CLAUDE', 'PAINEL_CAIXA']);
   const conf = {};
   for (const linha of lerTexto(arq).split(/\r?\n/)) {
     const m = linha.match(/^\s*([A-Z_]+)\s*=\s*(.*?)\s*$/);
@@ -288,6 +288,11 @@ async function baixarArquivo(fileId, nomeSugerido, idMensagem) {
   const r = await fetch(`${API}/file/bot${TOKEN}/${info.result.file_path}`, { redirect: 'error', signal: AbortSignal.timeout(120 * 1000) });
   if (!r.ok) throw new Error(`download falhou (HTTP ${r.status})`);
   const dados = Buffer.from(await r.arrayBuffer());
+  return guardarNaEntrada(dados, nomeSugerido || path.basename(info.result.file_path), idMensagem);
+}
+
+// Grava bytes recebidos (do Telegram ou da caixa do painel) na pasta de entrada do agente.
+function guardarNaEntrada(dados, nomeSugerido, idMensagem) {
   if (dados.length > 20 * 1024 * 1024) throw new Error('arquivo maior que 20 MB');
   if (!CONTA) fs.mkdirSync(ENTRADA, { recursive: true });
   // A pasta de entrada fica dentro da pasta do agente, onde ele escreve. Se
@@ -299,7 +304,7 @@ async function baixarArquivo(fileId, nomeSugerido, idMensagem) {
   }
   // Nome limpo: só letras, números, ponto, hífen e sublinhado. Um nome com
   // "..\" ou ":" não sai da pasta de entrada.
-  const base = (nomeSugerido || path.basename(info.result.file_path))
+  const base = String(nomeSugerido || 'arquivo')
     .normalize('NFKD').replace(/\p{M}/gu, '').replace(/[^\w.\-]+/g, '_').replace(/\.{2,}/g, '.').replace(/^\.+/, '').slice(-80) || 'arquivo';
   const carimbo = new Date().toISOString().replace(/[-:]/g, '').replace('T', '_').slice(0, 15);
   // O número da mensagem no nome: duas fotos do mesmo álbum chegam no mesmo
@@ -1540,6 +1545,9 @@ function atrasoPorExtenso(min) {
 // fingir ser aviso.
 async function descreverMensagem(m, partes, imagens, marca) {
   const aviso = t => partes.push(`(ponte [${marca}]: ${t})`);
+  // Anexos que vieram pela caixa do painel (já gravados na pasta de entrada pela ponte).
+  for (const t of (m.avisosPainel || [])) aviso(t);
+  for (const img of (m.imagensPainel || [])) imagens.push(img);
   // Mensagem ENCAMINHADA foi escrita por outra pessoa. É o jeito mais fácil de
   // um texto de fora chegar ao agente parecendo um pedido da dona.
   if (m.forward_origin || m.forward_from || m.forward_sender_name || m.forward_date) {
@@ -1620,10 +1628,10 @@ async function descreverAnexos(m, aviso, imagens) {
 
 // v0.2.0: um LOTE de mensagens vira UMA pergunta. Quem escreve "oi" / "tudo
 // bem?" / "queria te pedir uma coisa" em três mensagens recebe uma resposta só.
-async function montarPergunta(lote) {
+async function montarPergunta(lote, canal = 'Telegram') {
   const primeira = lote[0];
   const quando = quandoFoi(lote[lote.length - 1].date);
-  const titulo = lote.length > 1 ? `[${lote.length} mensagens seguidas pelo Telegram, ${quando}]` : `[Mensagem pelo Telegram, ${quando}]`;
+  const titulo = lote.length > 1 ? `[${lote.length} mensagens seguidas pelo ${canal}, ${quando}]` : `[Mensagem pelo ${canal}, ${quando}]`;
   const agoraTxt = new Date().toLocaleString('pt-BR', { hour12: false });
   const marca = randomBytes(3).toString('hex');
   const partes = [titulo, `(agora são ${agoraTxt}, horário deste computador)`];
@@ -1655,6 +1663,628 @@ async function avisarRecebido(chat, lote) {
     if (!r.ok) ok = false;
   }
   if (!ok) await enviar(chat, AVISO);
+}
+
+// ── CAIXA DO PAINEL (Escudeiro 2.0, passo 4) ─────────────────────────────────
+// O painel do dono é um SEGUNDO jeito de conversar, na MESMA fila da ponte (um escritor só: nunca dois
+// pensamentos ao mesmo tempo na mesma conversa). Liga só com PAINEL_CAIXA no ponte.env. A caixa tem duas
+// pastas, criadas pelo administrador: entrada/ (o painel escreve, a ponte lê e apaga) e saida/ (a ponte
+// escreve, o painel lê). As duas: dono = conta do painel, grupo = o da ponte, modo 2770. O agente não é do
+// grupo da ponte, então não alcança nenhuma das duas. Arquivo e áudio continuam só pelo Telegram.
+const PAINEL_CAIXA = (CONF.PAINEL_CAIXA || '').trim();
+const PAINEL_ENTRADA = PAINEL_CAIXA ? path.join(PAINEL_CAIXA, 'entrada') : '';
+const PAINEL_SAIDA = PAINEL_CAIXA ? path.join(PAINEL_CAIXA, 'saida') : '';
+const PAINEL_MAX_CARACTERES = 12000;   // em CARACTERES (pontos de código), a mesma conta do painel (texto ≤ 8000 + citação/reações)
+// Formato da caixa (v0.9.0, redesenho de 09/12/2026). A IDENTIDADE de uma mensagem é o id dela (16 hex, gerado
+// no navegador e repetido nas tentativas). Cada mensagem do painel é UM turno (sem juntar em lote: menos estados).
+// Entrada: <quando-ms>-<id>.json (+ anexos <mesma base>.a<N>); o <quando-ms> dá a ordem e a hora do pedido.
+// Saída: <id>-recebido.json, <id>-fim.json (desfecho) e <id>-dano.json (aviso de registro danificado); nomes FIXOS.
+// Recibo: o desfecho leva um código de entrega; depois de GUARDAR o desfecho no histórico, o painel deixa
+// <id>-fim.ok na entrada com esse código. Só um recibo com o código certo encerra o turno; até lá, se a saída
+// sumir (perdida ou recusada pelo painel), a ponte publica de novo (no máximo 5 vezes, depois desiste e registra).
+// Atualização da 0.8.0: atualize ponte e painel JUNTOS, com a caixa vazia (arquivo no formato antigo é avisado
+// no registro e não é processado).
+const PAINEL_ARQ = /^([0-9]{13})-([0-9a-f]{16})\.json$/;
+const PAINEL_ARQ_ANTIGO = /^[0-9]{13}-[0-9a-f]{8}\.json$/;
+const PAINEL_MAX_RESPOSTA = 20000;   // o mesmo corte do painel (o texto entra inteiro no histórico dele)
+const PAINEL_MAX_PUBLICACOES = 5;
+const TURNOS = path.join(ESTADO, 'turnos');          // diário: um arquivo por mensagem, só desta conta (700)
+const TURNOS_ABERTOS = path.join(TURNOS, 'abertos');  // marca vazia <id> = turno ainda aberto (a volta só olha estes)
+const FORMATO_TURNO = 2;
+const HEX16 = /^[0-9a-f]{16}$/;
+let PAINEL_OK = false;
+
+function conferirCaixaPainel() {   // '' = tudo certo; senão, o motivo (a caixa fica desligada)
+  if (!PAINEL_CAIXA) return 'sem PAINEL_CAIXA no ponte.env';
+  if (process.platform === 'win32') return 'caixa do painel não existe no Windows';
+  if (!path.isAbsolute(PAINEL_CAIXA) || path.resolve(PAINEL_CAIXA) !== PAINEL_CAIXA) return 'PAINEL_CAIXA tem de ser um caminho absoluto, sem ".."';
+  if (CONTA && PAINEL_CAIXA !== `${BASE_ENTRADA}/painel-${CONTA.slice('agente-'.length)}`) return `PAINEL_CAIXA tem de ser ${BASE_ENTRADA}/painel-<nome>`;
+  try {
+    const raiz = fs.lstatSync(PAINEL_CAIXA);
+    if (!raiz.isDirectory() || raiz.uid !== 0 || (raiz.mode & 0o022)) return 'a pasta da caixa tem de ser do root, sem escrita para outros';
+    for (const p of [PAINEL_ENTRADA, PAINEL_SAIDA]) {
+      const st = fs.lstatSync(p);
+      if (!st.isDirectory()) return `${path.basename(p)} não é pasta de verdade`;
+      if ((st.mode & 0o7777) !== 0o2770) return `${path.basename(p)} tem de ter modo 2770`;
+      if (st.gid !== process.getgid()) return `${path.basename(p)} tem de ser do grupo da ponte`;
+      if (st.uid === 0 || st.uid === process.getuid()) return `${path.basename(p)} tem de ser da conta do painel`;
+      // a conta do agente nunca pode ser dona da caixa (ela escreveria pedidos "da dona")
+      if (CONTA && (UID_AGENTE < 0 || st.uid === UID_AGENTE)) return `${path.basename(p)} não pode ser da conta do agente`;
+    }
+    for (const d of [TURNOS, TURNOS_ABERTOS]) {
+      fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+      sincronizarPasta(path.dirname(d));   // a pasta recém-criada fica gravada na pasta-mãe (corte de energia)
+      const st = fs.lstatSync(d);
+      if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o077)) return `${d} tem de ser pasta desta conta, modo 700`;
+    }
+  } catch (e) { return `não consegui conferir a caixa (${e.code || e.message})`; }
+  return donaDaCaixa();
+}
+
+// ── gravação durável ─────────────────────────────────────────────────────────
+function escreverTudo(fd, buf) {   // writeSync pode escrever menos que o pedido: repete até o fim
+  let feito = 0;
+  while (feito < buf.length) {
+    const n = fs.writeSync(fd, buf, feito, buf.length - feito);
+    if (n <= 0) throw new Error('gravação parcial');
+    feito += n;
+  }
+}
+function sincronizarPasta(dir) {   // a troca de nome (rename/link/unlink) vai para o disco; falha = erro
+  const fd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+// Temporário único, completo e sincronizado; devolve o caminho (quem chama decide rename/link).
+function gravarTemporario(dir, prefixo, conteudo, modo) {
+  const tmp = path.join(dir, `.${prefixo}.${randomBytes(4).toString('hex')}.tmp`);
+  const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, modo);
+  try { escreverTudo(fd, Buffer.isBuffer(conteudo) ? conteudo : Buffer.from(conteudo, 'utf8')); fs.fchmodSync(fd, modo); fs.fsyncSync(fd); }
+  catch (e) { fs.closeSync(fd); try { fs.rmSync(tmp, { force: true }); } catch { } throw e; }
+  fs.closeSync(fd);
+  return tmp;
+}
+
+// UMA ponte por caixa, pela configuração: na primeira vez a ponte publica em entrada/.ponte-dona a identidade
+// desta instalação (hash da pasta estado), já preenchida (temporário + link: nasce inteiro ou não nasce; nunca
+// sobrescreve). Outra instalação apontando para a mesma caixa fica com a caixa DESLIGADA, dizendo por quê.
+function donaDaCaixa() {
+  const arq = path.join(PAINEL_ENTRADA, '.ponte-dona');
+  const eu = createHash('sha256').update(fs.realpathSync(ESTADO)).digest('hex').slice(0, 32);
+  try {   // já marcada? confere sem gravar nada (uma falha de espaço/permissão não desliga uma caixa que já é nossa)
+    const lido = fs.readFileSync(arq, 'utf8').trim();
+    return lido === eu ? '' : `esta caixa pertence a OUTRA instalação da ponte (${arq}). Duas pontes na mesma caixa não podem; se você mudou a instalação de lugar, apague esse arquivo e reinicie`;
+  } catch (e) { if (e.code !== 'ENOENT') return `não consegui ler ${arq} (${e.code || e.message})`; }
+  let tmp;
+  try {
+    tmp = gravarTemporario(PAINEL_ENTRADA, 'ponte-dona', `${eu}\n`, 0o640);
+    fs.linkSync(tmp, arq);
+    sincronizarPasta(PAINEL_ENTRADA);
+    return '';
+  } catch (e) {
+    if (e.code !== 'EEXIST') return `não consegui marcar a caixa como desta ponte (${e.code || e.message})`;
+  } finally { if (tmp) { try { fs.rmSync(tmp, { force: true }); } catch { } } }
+  let lido = '';
+  try { lido = fs.readFileSync(arq, 'utf8').trim(); } catch (e) { return `não consegui ler ${arq} (${e.code || e.message})`; }
+  if (lido === eu) return '';
+  return `esta caixa pertence a OUTRA instalação da ponte (${arq}). Duas pontes na mesma caixa não podem; se você mudou a instalação de lugar, apague esse arquivo e reinicie`;
+}
+
+// ── diário dos turnos ────────────────────────────────────────────────────────
+// turnos/<id>.json existe = a ponte JÁ ACEITOU essa mensagem (caminho fixo, do aceite para sempre); ela nunca é executada
+// de novo, venha de onde vier. O diário NÃO é podado (~1 KB por mensagem): a prova dura para sempre.
+// Fases: aceito → respondido (com o desfecho) → publicado → confirmado | desistindo → desistiu (sem recibo depois de 5
+// publicações: o aviso final é publicado ANTES de encerrar)
+const FASES = new Set(['aceito', 'respondido', 'publicado', 'confirmado', 'desistindo', 'avisando', 'desistiu']);
+function arqTurno(id) { return path.join(TURNOS, `${id}.json`); }
+function marcaAberto(id) { return path.join(TURNOS_ABERTOS, id); }
+
+function gravarTurno(id, dados) {   // lança se não conseguir: quem chama decide
+  const tmp = gravarTemporario(TURNOS, id, JSON.stringify({ ...dados, formato: FORMATO_TURNO, id, t: Date.now() }), 0o600);
+  fs.renameSync(tmp, arqTurno(id));
+  sincronizarPasta(TURNOS);
+}
+// Aceitação: o arquivo do turno NASCE por link() de um temporário completo. Se já existe (outra aceitação,
+// mesmo de outra ponte que escapou da trava), falha com EEXIST e esta NÃO roda a mensagem.
+// O arquivo do turno fica SEMPRE no mesmo caminho (turnos/<id>.json), do aceite para sempre: a prova é estável.
+// Ordem: marca "aberto" primeiro (marca sem turno é inofensiva: a volta a descarta), depois o link.
+function aceitarTurno(id, dados) {
+  fs.closeSync(fs.openSync(marcaAberto(id), fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600));
+  sincronizarPasta(TURNOS_ABERTOS);
+  const tmp = gravarTemporario(TURNOS, id, JSON.stringify({ ...dados, formato: FORMATO_TURNO, id, t: Date.now() }), 0o600);
+  try { fs.linkSync(tmp, arqTurno(id)); }
+  finally { try { fs.rmSync(tmp, { force: true }); } catch { } }
+  sincronizarPasta(TURNOS);
+}
+
+function encerrarTurno(id, dados) {   // grava a fase final e tira a marca "aberto" (o turno fica onde está)
+  gravarTurno(id, dados);
+  fs.rmSync(marcaAberto(id), { force: true });
+  sincronizarPasta(TURNOS_ABERTOS);
+}
+
+function turnoValido(d, id) {
+  if (!d || typeof d !== 'object' || d.formato !== FORMATO_TURNO || d.id !== id || !FASES.has(d.fase)) return false;
+  if (d.nova !== undefined && d.nova !== true) return false;
+  if (!Number.isFinite(d.quando)) return false;
+  if (d.fase === 'aceito') return true;
+  if (d.entregaAviso !== undefined && !(typeof d.entregaAviso === 'string' && HEX16.test(d.entregaAviso))) return false;
+  if (d.avisos !== undefined && !(Number.isInteger(d.avisos) && d.avisos >= 0 && d.avisos <= PAINEL_MAX_PUBLICACOES)) return false;
+  if (d.fase === 'avisando' && d.entregaAviso === undefined) return false;
+  if (!(Number.isInteger(d.publicacoes ?? 0) && (d.publicacoes ?? 0) >= 0 && (d.publicacoes ?? 0) <= PAINEL_MAX_PUBLICACOES + 1)) return false;
+  return !!d.resposta && ['resposta', 'erro'].includes(d.resposta.tipo) && typeof d.resposta.texto === 'string' &&
+    typeof d.entrega === 'string' && HEX16.test(d.entrega) && Number.isInteger(d.publicacoes ?? 0);
+}
+
+// { existe:false } | { existe:true, dados } | { existe:true, erro }.
+function lerTurno(id) {
+  for (const arq of [arqTurno(id)]) {
+    let bruto;
+    try { bruto = fs.readFileSync(arq, 'utf8'); }
+    catch (e) { if (e.code === 'ENOENT') continue; return { existe: true, erro: e.code || e.message }; }
+    try { const d = JSON.parse(bruto); if (turnoValido(d, id)) return { existe: true, dados: d }; } catch { }
+    return { existe: true, erro: 'conteúdo inválido' };
+  }
+  return { existe: false };
+}
+
+// Turno com diário danificado: a mensagem NUNCA roda de novo (o arquivo existe), e a dona é avisada por um nome
+// próprio (<id>-dano.json: não substitui um desfecho que ainda esteja esperando o painel). Avisada = depois de
+// publicar com sucesso (uma vez por execução da ponte; o painel deduplica pelo nome entre execuções).
+const avisadosDanificados = new Set();
+function avisarDiarioDanificado(id, motivo) {
+  if (avisadosDanificados.has(id)) return;
+  registrar(`painel: diário do turno ${id} danificado (${motivo}); a mensagem não roda de novo, confira estado/turnos/${id}.json`);
+  if (publicarSaida(id, 'dano', { tipo: 'erro', ids: [id],
+    texto: '⚠️ O registro desta mensagem na ponte está danificado. Ela não será executada de novo; confira se o que você pediu foi feito.' })) {
+    avisadosDanificados.add(id);
+  }
+}
+
+// ── leitura da caixa ─────────────────────────────────────────────────────────
+// "não consegui ler agora" (erroLeitura) × "é inválido" (dados: null; inclui atalho no lugar do arquivo).
+function lerJsonCaixa(arq, max = 64 * 1024) {
+  let bruto;
+  try {
+    const fd = fs.openSync(arq, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.size > max) return { dados: null };
+      bruto = fs.readFileSync(fd, 'utf8');
+    } finally { fs.closeSync(fd); }
+  } catch (e) { return e.code === 'ELOOP' ? { dados: null } : { erroLeitura: e.code || e.message }; }
+  try { return { dados: JSON.parse(bruto) }; } catch { return { dados: null }; }
+}
+
+function apagarDaEntrada(nomeMsg) {   // a mensagem e os anexos dela
+  const base = nomeMsg.slice(0, -'.json'.length);
+  for (let i = 0; i < 10; i++) { try { fs.rmSync(path.join(PAINEL_ENTRADA, `${base}.a${i}`), { force: true }); } catch { } }
+  try { fs.rmSync(path.join(PAINEL_ENTRADA, nomeMsg), { force: true }); } catch { }
+}
+
+function quarentena(nomeMsg) {   // oculto (começa com ".") e fora do padrão: ninguém processa de novo
+  try { fs.renameSync(path.join(PAINEL_ENTRADA, nomeMsg), path.join(PAINEL_ENTRADA, `.invalido-${nomeMsg}`)); }
+  catch { try { fs.rmSync(path.join(PAINEL_ENTRADA, nomeMsg), { force: true }); } catch { } }
+  const base = nomeMsg.slice(0, -'.json'.length);
+  for (let i = 0; i < 10; i++) { try { fs.rmSync(path.join(PAINEL_ENTRADA, `${base}.a${i}`), { force: true }); } catch { } }
+}
+
+// Esquema completo: id = o do nome; texto string (ou ausente); nova = true só no botão "/nova" (comando separado
+// do texto); anexos ausente ou lista de até 10 objetos {arq: "<base>.a<i>", nome: string?}.
+function mensagemValida(d, idDoNome, nomeMsg) {
+  if (!d || typeof d !== 'object' || Array.isArray(d) || d.id !== idDoNome) return false;
+  if (d.texto !== undefined && typeof d.texto !== 'string') return false;
+  if (d.nova !== undefined && d.nova !== true) return false;
+  if (d.anexos !== undefined) {
+    const base = nomeMsg.slice(0, -'.json'.length);
+    if (!Array.isArray(d.anexos) || d.anexos.length > 10) return false;
+    if (!d.anexos.every((a, i) => a && typeof a === 'object' && a.arq === `${base}.a${i}` &&
+        (a.nome === undefined || typeof a.nome === 'string'))) return false;
+  }
+  return d.nova === true || !!(String(d.texto || '').trim() || (d.anexos || []).length);
+}
+
+let avisouFormatoAntigo = false;
+
+// As mensagens da caixa válidas e ainda NÃO aceitas, em ordem. A volta só processa a PRIMEIRA; se ela não dá para
+// ler agora, vem como { pulada } e a fila espera. Cópias de mensagens já aceitas
+// são apagadas sem rodar; ilegível agora = a fila espera (ordem estrita); inválida = quarentena.
+function* candidatasPainel() {
+  let todos;
+  try { todos = fs.readdirSync(PAINEL_ENTRADA); } catch { return; }
+  if (!avisouFormatoAntigo && todos.some(n => PAINEL_ARQ_ANTIGO.test(n))) {
+    avisouFormatoAntigo = true;
+    registrar('painel: há mensagens no formato ANTIGO (0.8.0) na caixa; elas não são processadas. Peça para mandar de novo e apague-as.');
+  }
+  for (const n of todos.filter(x => PAINEL_ARQ.test(x)).sort()) {
+    const [, ms, id] = n.match(PAINEL_ARQ);
+    const t = lerTurno(id);
+    if (t.existe) {   // já aceita (sobrou de uma queda, reenvio, ou cópia): NUNCA roda de novo
+      if (t.erro === 'conteúdo inválido') { avisarDiarioDanificado(id, t.erro); continue; }   // nunca roda de novo
+      if (t.erro) { yield { pulada: true, diario: true, nome: n, id, quando: Number(ms), motivo: `diário: ${t.erro}` }; continue; }
+      apagarDaEntrada(n); registrar('painel: mensagem repetida ignorada (já tinha sido aceita)'); continue;
+    }
+    const lido = lerJsonCaixa(path.join(PAINEL_ENTRADA, n));
+    if (lido.erroLeitura) {   // fica para a próxima volta; o laço precisa SABER (o /nova não passa na frente dela)
+      registrar(`painel: não consegui ler uma mensagem (${lido.erroLeitura}); fica para a próxima volta`);
+      yield { pulada: true, nome: n, id, quando: Number(ms), motivo: lido.erroLeitura };
+      continue;
+    }
+    if (!mensagemValida(lido.dados, id, n)) { quarentena(n); registrar('painel: mensagem inválida posta em quarentena'); continue; }
+    yield { nome: n, id, quando: Number(ms), dados: lido.dados };   // lê uma por vez, só até achar a que roda
+  }
+}
+
+// Lê os anexos ANTES de aceitar. Falha passageira = lança (a mensagem fica na caixa). Anexo impossível
+// (faltando, atalho, > 20 MB, não comum) = { recusa } e a mensagem é RECUSADA sem rodar.
+function lerAnexosPainel(item) {
+  const base = item.nome.slice(0, -'.json'.length);
+  const anexos = [];
+  for (const [i, a] of (item.dados.anexos || []).entries()) {
+    let fd;
+    try { fd = fs.openSync(path.join(PAINEL_ENTRADA, `${base}.a${i}`), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+    catch (e) {
+      if (['ENOENT', 'ELOOP'].includes(e.code)) return { recusa: 'um anexo não chegou inteiro à caixa' };
+      throw e;
+    }
+    try {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return { recusa: 'um anexo não é um arquivo comum' };
+      if (st.size > 20 * 1024 * 1024) return { recusa: 'um anexo passa de 20 MB' };
+      anexos.push({ nome: (a.nome || '').trim() ? a.nome.slice(0, 120) : `anexo${i}`, dados: fs.readFileSync(fd) });
+    } finally { fs.closeSync(fd); }
+  }
+  return { anexos };
+}
+
+// Copia os anexos para a entrada do agente. O id da mensagem vai no nome (sem colisão entre mensagens). Se a
+// cópia já existe (refeita depois de uma queda), só é reaproveitada com o conteúdo IDÊNTICO; senão, outro nome.
+function copiarAnexo(a, idm) {
+  try { return guardarNaEntrada(a.dados, a.nome, idm); }
+  catch (e) {
+    if (e.code !== 'EEXIST' || !e.path) throw e;
+    let igual = false;
+    try { igual = fs.readFileSync(e.path).equals(a.dados); } catch { }
+    if (igual) return e.path;
+    return guardarNaEntrada(a.dados, a.nome, `${idm}-${randomBytes(3).toString('hex')}`);
+  }
+}
+
+function paraMensagemDoAgente(item, anexos) {
+  // a hora é a do PEDIDO (do nome do arquivo), não a do processamento: um pedido parado na caixa chega como antigo
+  // corte por CARACTERE (como o painel conta); o painel já recusa texto maior, então aqui é só a última trava
+  const m = { id: item.id, text: Array.from(String(item.dados.texto || '')).slice(0, PAINEL_MAX_CARACTERES).join(''), date: Math.floor(item.quando / 1000),
+    avisosPainel: [], imagensPainel: [] };
+  anexos.forEach((a, i) => {
+    const destino = copiarAnexo(a, `painel-${item.id}-${i}`);
+    const ehImagem = /\.(png|jpe?g|gif|webp)$/i.test(destino);
+    if (ehImagem) m.imagensPainel.push(destino);
+    m.avisosPainel.push(ehImagem
+      ? `ela mandou uma imagem pelo painel, anexada; cópia salva em ${CONTA ? destino : path.relative(PASTA_AGENTE, destino)}.`
+      : `ela mandou um arquivo pelo painel, salvo em ${CONTA ? destino : path.relative(PASTA_AGENTE, destino)}.`);
+  });
+  return m;
+}
+
+// Limpeza da entrada: anexo sem mensagem há mais de 1 hora (data de modificação; um reenvio regrava e renova) e
+// recibo (<id>-fim.ok) que nenhum turno publicado está esperando, também depois de 1 hora.
+function limparEntrada() {
+  let nomes;
+  try { nomes = fs.readdirSync(PAINEL_ENTRADA); } catch { return; }
+  const velho = n => { try { return Date.now() - fs.lstatSync(path.join(PAINEL_ENTRADA, n)).mtimeMs > 60 * 60 * 1000; } catch { return false; } };
+  for (const n of nomes) {
+    const ok = n.match(/^([0-9a-f]{16})-(?:fim|dano)\.ok$/);
+    const anexo = n.match(/^([0-9]{13}-[0-9a-f]{16})\.a[0-9]$/);
+    if (ok) {
+      const t = lerTurno(ok[1]);
+      if (t.dados && ['publicado', 'respondido', 'desistindo', 'avisando'].includes(t.dados.fase)) continue;
+    } else if (!anexo || fs.existsSync(path.join(PAINEL_ENTRADA, `${anexo[1]}.json`))) continue;
+    if (!velho(n)) continue;
+    if (ok) { try { fs.rmSync(path.join(PAINEL_ENTRADA, n), { force: true }); } catch { } continue; }
+    // Anexo órfão: primeiro TIRA do caminho (rename para um nome oculto desta volta) e só então confere de novo.
+    // Se nesse meio-tempo o painel regravou o anexo ou publicou a mensagem dele, devolve; senão apaga.
+    const lixo = path.join(PAINEL_ENTRADA, `.lixo-${n}-${randomBytes(3).toString('hex')}`);
+    try { fs.renameSync(path.join(PAINEL_ENTRADA, n), lixo); } catch { continue; }
+    let fresco = true;
+    try { fresco = Date.now() - fs.lstatSync(lixo).mtimeMs <= 60 * 60 * 1000; } catch { }
+    if (fresco || fs.existsSync(path.join(PAINEL_ENTRADA, `${anexo[1]}.json`))) {
+      try { fs.linkSync(lixo, path.join(PAINEL_ENTRADA, n)); } catch { }   // link: nunca sobrescreve um anexo novo
+    }
+    try { fs.rmSync(lixo, { force: true }); } catch { }
+  }
+}
+
+// Recibo do painel: só arquivo comum, pequeno, sem seguir atalho e sem bloquear (um FIFO não trava a ponte).
+// null = não há recibo; '' = há algo, mas não é um recibo válido (é apagado).
+function lerRecibo(arq) {
+  let fd;
+  try { fd = fs.openSync(arq, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
+  catch (e) { return e.code === 'ENOENT' ? null : ''; }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 64) return '';
+    return fs.readFileSync(fd, 'utf8').trim();
+  } catch { return ''; } finally { fs.closeSync(fd); }
+}
+
+// ── saída ────────────────────────────────────────────────────────────────────
+// A saída só conta como "ainda lá" se for um arquivo comum de verdade (um atalho no lugar dela não segura o turno:
+// o painel põe atalho em quarentena, e a ponte publica de novo).
+function saidaPresente(nome) {
+  try { return fs.lstatSync(path.join(PAINEL_SAIDA, nome)).isFile(); } catch { return false; }
+}
+
+function publicarSaida(id, tipo, obj) {   // nome fixo por (id, tipo); temporário + rename + fsync da pasta
+  try {
+    const tmp = gravarTemporario(PAINEL_SAIDA, `${id}-${tipo}`, JSON.stringify({ ...obj, quando: Math.floor(Date.now() / 1000) }), 0o664);
+    try { fs.renameSync(tmp, path.join(PAINEL_SAIDA, `${id}-${tipo}.json`)); }
+    catch (e) { try { fs.rmSync(tmp, { force: true }); } catch { } throw e; }
+    sincronizarPasta(PAINEL_SAIDA);
+    return true;
+  } catch (e) {
+    registrar(`painel: não consegui publicar na saída (${e.code || e.message})`);
+    return false;
+  }
+}
+
+// Texto que o painel aceita: sem metade de emoji (substituto isolado vira U+FFFD) e cortado por CARACTERE.
+function textoParaPainel(texto) {
+  let t = String(texto).replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '�');
+  const aviso = '\n\n(✂️ A resposta era mais longa que o painel mostra; o resto ficou de fora. Peça a continuação.)';
+  const cars = Array.from(t);
+  if (cars.length > PAINEL_MAX_RESPOSTA) t = cars.slice(0, PAINEL_MAX_RESPOSTA - Array.from(aviso).length).join('') + aviso;
+  return t;
+}
+
+// Publica o desfecho do diário (com o código de entrega) e marca "publicado" (conta as publicações).
+function publicarTurno(d) {
+  if (!publicarSaida(d.id, 'fim', { tipo: d.resposta.tipo, ids: [d.id], texto: d.resposta.texto, entrega: d.entrega })) return false;
+  try { gravarTurno(d.id, { ...d, fase: 'publicado', publicacoes: (d.publicacoes || 0) + 1 }); }
+  catch (e) { registrar(`painel: não consegui marcar como publicado (${e.code || e.message})`); }
+  return true;
+}
+
+// A cada volta, para cada turno ainda ABERTO (marca em turnos/abertos/; os encerrados não são relidos):
+//   aceito     → a ponte caiu no meio: o desfecho vira o aviso "não sei se terminei" (no diário ANTES de publicar)
+//   respondido → publica
+//   publicado  → recibo com o código certo? encerra. Saída sumiu sem recibo? publica de novo (até 5 vezes).
+// Devolve true se a fila pode andar; false se algum turno aberto não pôde ser lido/avançado AGORA (pode ser um /nova
+// pendente: nada roda antes de resolver, para nenhuma mensagem cair na sessão errada).
+function recuperarTurnos() {
+  let ids;
+  try { ids = fs.readdirSync(TURNOS_ABERTOS).filter(n => HEX16.test(n)); }
+  catch (e) { return e.code === 'ENOENT'; }   // sem diário ainda (caixa nunca ligada) = nada pendente
+  if (!ids.length) return true;   // nenhum turno aberto: nada a garantir, a fila anda
+  // Antes de LIBERAR qualquer coisa com base no diário, garante no disco o que já se vê nele (e a sessão apagada):
+  // um rename cujo fsync falhou numa volta anterior aparece legível, mas pode não sobreviver a um corte de energia.
+  try { sincronizarPasta(TURNOS); sincronizarPasta(ESTADO); }
+  catch (e) { registrar(`painel: não consegui sincronizar o diário (${e.code || e.message}); a fila espera`); return false; }
+  let livre = true;
+  for (const id of ids) {
+    const t = lerTurno(id);
+    if (!t.existe) {   // marca sem turno: a aceitação não chegou ao link (a mensagem não rodou); descarta a marca
+      // ...mas só depois de 10 min (uma aceitação em andamento, mesmo de outro processo, leva milissegundos)
+      try {
+        if (Date.now() - fs.lstatSync(marcaAberto(id)).mtimeMs > 10 * 60 * 1000) {
+          fs.rmSync(marcaAberto(id), { force: true }); sincronizarPasta(TURNOS_ABERTOS);
+        }
+      } catch { }
+      continue;
+    }
+    if (t.erro) {
+      if (t.erro === 'conteúdo inválido') { if (PAINEL_OK) avisarDiarioDanificado(id, t.erro); }
+      else { registrar(`painel: não consegui ler o diário do turno ${id} agora (${t.erro}); a fila espera`); livre = false; }
+      continue;
+    }
+    const d = t.dados;
+    // Caixa NÃO validada (desligada, de outra instalação, com problema): só o que é LOCAL — concluir um /nova
+    // (apagar a sessão e guardar o desfecho no diário). Nada é publicado nem lido da caixa; isso fica para quando
+    // ela passar pela conferência.
+    if (!PAINEL_OK) {
+      if (d.fase === 'aceito' && d.nova === true) {
+        try {
+          fs.rmSync(SESSAO_ARQ, { force: true });
+          sincronizarPasta(ESTADO);
+          gravarTurno(id, { ...d, fase: 'respondido', entrega: randomBytes(8).toString('hex'), publicacoes: 0,
+            resposta: { tipo: 'resposta', texto: 'Combinado, começamos uma conversa nova 🌱 (minha memória em arquivos continua aqui).' } });
+          registrar('painel: /nova interrompido concluído no diário (a caixa está desligada; o desfecho sai quando ela voltar)');
+        } catch (e) { registrar(`painel: não consegui concluir o /nova pendente (${e.code || e.message})`); livre = false; }
+      }
+      continue;
+    }
+    try {
+      if (d.fase === 'aceito' && d.nova === true) {
+        // /nova interrompido: apagar a sessão é idempotente, então a recuperação CONCLUI o pedido (a mensagem seguinte
+        // só roda depois disso, porque a recuperação vem antes de pegar a próxima da fila)
+        fs.rmSync(SESSAO_ARQ, { force: true });
+        sincronizarPasta(ESTADO);
+        const fim = { ...d, fase: 'respondido', entrega: randomBytes(8).toString('hex'), publicacoes: 0,
+          resposta: { tipo: 'resposta', texto: 'Combinado, começamos uma conversa nova 🌱 (minha memória em arquivos continua aqui).' } };
+        gravarTurno(id, fim);
+        registrar('painel: /nova interrompido foi concluído na volta');
+        publicarTurno(fim);
+      } else if (d.fase === 'aceito') {
+        const aviso = { ...d, fase: 'respondido', entrega: randomBytes(8).toString('hex'), publicacoes: 0, resposta: { tipo: 'erro',
+          texto: '⚠️ Fui interrompida no meio desta mensagem e não sei se terminei o que você pediu. Confere antes de pedir de novo.' } };
+        gravarTurno(id, aviso);
+        registrar('painel: turno interrompido avisado à dona');
+        publicarTurno(aviso);
+      } else if (d.fase === 'respondido') {
+        publicarTurno(d);
+      } else if (d.fase === 'confirmado' || d.fase === 'desistiu') {
+        fs.rmSync(marcaAberto(id), { force: true });   // encerrado, mas a marca não tinha saído
+        sincronizarPasta(TURNOS_ABERTOS);
+      } else if (d.fase === 'desistindo' || d.fase === 'avisando') {
+        // O aviso final também tem recibo (<id>-dano.ok com o código dele). Sem recibo e com a saída sumida, publica
+        // de novo (até 5 vezes; depois encerra e fica só no registro).
+        const ok = path.join(PAINEL_ENTRADA, `${id}-dano.ok`);
+        const recibo = lerRecibo(ok);
+        if (d.fase === 'avisando' && recibo === d.entregaAviso) {
+          encerrarTurno(id, { ...d, fase: 'desistiu' });
+          try { fs.rmSync(ok, { force: true }); } catch { }
+        } else if (d.fase === 'avisando' && saidaPresente(`${id}-dano.json`)) {
+          if (recibo !== null) { try { fs.rmSync(ok, { force: true }); } catch { } }
+        } else if ((d.avisos || 0) >= PAINEL_MAX_PUBLICACOES) {
+          encerrarTurno(id, { ...d, fase: 'desistiu' });
+          registrar(`painel: o painel também não confirmou o aviso final de ${id}; encerrado (está no diário)`);
+        } else {
+          const entregaAviso = d.entregaAviso || randomBytes(8).toString('hex');
+          if (publicarSaida(id, 'dano', { tipo: 'erro', ids: [id], entrega: entregaAviso,
+            texto: '⚠️ Terminei esta mensagem, mas o painel não conseguiu guardar a minha resposta. Ela está no registro da ponte; peça para alguém conferir.' })) {
+            gravarTurno(id, { ...d, fase: 'avisando', entregaAviso, avisos: (d.avisos || 0) + 1 });
+          }
+        }
+      } else if (d.fase === 'publicado') {
+        const ok = path.join(PAINEL_ENTRADA, `${id}-fim.ok`);
+        const recibo = lerRecibo(ok);
+        if (recibo === d.entrega) {
+          encerrarTurno(id, { ...d, fase: 'confirmado' });
+          try { fs.rmSync(ok, { force: true }); } catch { }
+        } else if (recibo !== null) {
+          try { fs.rmSync(ok, { force: true }); } catch { }   // recibo de outra entrega: não vale
+        } else if (!saidaPresente(`${id}-fim.json`)) {
+          if ((d.publicacoes || 0) >= PAINEL_MAX_PUBLICACOES) {
+            // vai para "desistindo" (no diário) e a volta seguinte publica o aviso final antes de encerrar
+            gravarTurno(id, { ...d, fase: 'desistindo' });
+            registrar(`painel: o painel não confirmou o desfecho de ${id} depois de ${PAINEL_MAX_PUBLICACOES} publicações; vou desistir (está no diário)`);
+          } else publicarTurno(d);   // saiu sem recibo (perdida ou recusada pelo painel): publica de novo
+        }
+      }
+    } catch (e) {
+      registrar(`painel: não consegui avançar o turno ${id} (${e.code || e.message}); tento na próxima volta`);
+      if (d.fase === 'aceito') livre = false;   // um /nova (ou aviso) que não terminou segura a fila
+    }
+  }
+  return livre;
+}
+
+// Ganchos de teste: o teste de quedas troca isto por uma função que "derruba" a ponte num ponto escolhido.
+let pontoDeQueda = () => { };
+
+// O Telegram usa a MESMA sessão do agente: antes de buscar mensagens no Telegram, um turno do painel pendente (ex.:
+// um /nova interrompido) é concluído primeiro, senão a mensagem do Telegram cairia na sessão antiga. Se o diário não
+// dá para ler, espera sem prazo (o registro avisa a cada 5 min).
+// Roda antes de cada busca no Telegram. Funciona MESMO com a caixa desligada (o diário é desta conta). Sem prazo
+// para liberar: enquanto um turno aberto não pode ser resolvido, o Telegram espera (e o registro avisa a cada 5 min).
+async function esperarBarreiraPainel() {
+  if (!PAINEL_CAIXA) return;
+  const inicio = Date.now();
+  let avisos = 0;
+  while (!recuperarTurnos()) {
+    const min = Math.floor((Date.now() - inicio) / 60000);
+    if (min >= 5 * (avisos + 1)) { avisos++; registrar(`painel: há ${min} min um turno do painel pendente segura as mensagens (veja os avisos acima)`); }
+    await dormir(5000);
+  }
+}
+
+let ultimaConferenciaCaixa = 0;
+const falhasDaFila = new Map();   // nome → desde quando a primeira da fila não dá para ler
+async function processarPainel() {
+  if (!PAINEL_OK) {
+    // caixa desligada: reconfere a cada minuto (um motivo passageiro, como disco cheio, não exige reiniciar)
+    if (!PAINEL_CAIXA || Date.now() - ultimaConferenciaCaixa < 60 * 1000) return;
+    ultimaConferenciaCaixa = Date.now();
+    if (conferirCaixaPainel()) return;
+    PAINEL_OK = true;
+    registrar('caixa do painel ligada (reconferida)');
+  }
+  try { await processarPainelUmaVez(); }
+  catch (e) { registrar(`painel: erro inesperado na caixa (${e.code || e.message}); sigo na próxima volta`); }
+}
+
+async function processarPainelUmaVez() {
+  if (!recuperarTurnos()) return;   // turno aberto pendente (diário ilegível, /nova inacabado): a fila espera
+  limparEntrada();
+  // ORDEM ESTRITA: só a PRIMEIRA mensagem da fila pode rodar. Se ela não dá para ler agora (falha passageira), a fila
+  // ESPERA (nada passa na frente, nem /nova). Se a falha dura mais de 10 min, ela é RECUSADA com aviso à dona
+  // (nunca roda pela metade) e a fila anda.
+  let item = null, lidos = null, msg = null;
+  for (const c of candidatasPainel()) {
+    if (!c.pulada) {
+      try {
+        const l = lerAnexosPainel(c);
+        msg = l.recusa ? null : paraMensagemDoAgente(c, l.anexos);   // cópias ANTES de aceitar
+        item = c; lidos = l;
+        falhasDaFila.delete(c.nome);
+        break;
+      } catch (e) { registrar(`painel: não consegui ler/copiar um anexo (${e.code || e.message}); a fila espera`); c.motivo = e.code || e.message; }
+    }
+    // diário de uma mensagem que JÁ pode ter sido aceita: só espera (refazer o aceite não é o caminho)
+    if (c.diario) return;
+    const desde = falhasDaFila.get(c.nome) || Date.now();
+    falhasDaFila.set(c.nome, desde);
+    if (Date.now() - desde < 10 * 60 * 1000) return;   // espera, na ordem
+    falhasDaFila.delete(c.nome);
+    item = { nome: c.nome, id: c.id, quando: c.quando, dados: {} };
+    lidos = { recusa: `não consegui ler a mensagem na caixa por mais de 10 minutos (${c.motivo || 'erro de leitura'})` };
+    break;
+  }
+  if (!item) return;
+  const id = item.id;
+  // 1) ACEITA no diário (daqui em diante nunca roda de novo), 2) "recebido", 3) só então tira da caixa.
+  pontoDeQueda('antes-de-aceitar');
+  try { aceitarTurno(id, { fase: 'aceito', quando: item.quando, ...(item.dados.nova === true && !lidos.recusa ? { nova: true } : {}) }); }
+  catch (e) {
+    if (e.code === 'EEXIST') { registrar('painel: a mensagem já tinha sido aceita (outra volta/ponte); não rodo de novo'); return; }
+    throw e;
+  }
+  pontoDeQueda('aceito');
+  publicarSaida(id, 'recebido', { tipo: 'recebido', ids: [id] });
+  pontoDeQueda('recebido');
+  apagarDaEntrada(item.nome);
+  pontoDeQueda('fora-da-caixa');
+
+  let resposta;
+  if (lidos.recusa) {
+    registrar(`painel: mensagem recusada sem rodar (${lidos.recusa})`);
+    resposta = { tipo: 'erro', texto: `⚠️ Não fiz nada com esta mensagem: ${lidos.recusa}. Manda de novo, por favor.` };
+  } else if (item.dados.nova === true) {
+    fs.rmSync(SESSAO_ARQ, { force: true });
+    sincronizarPasta(ESTADO);   // a sessão apagada fica apagada mesmo com corte de energia
+    registrar('conversa reiniciada a pedido da dona (painel)');
+    resposta = { tipo: 'resposta', texto: 'Combinado, começamos uma conversa nova 🌱 (minha memória em arquivos continua aqui).' };
+  } else if (configNaPastaDoAgente()) {
+    registrar('RECUSADO: apareceu uma pasta .codex na pasta do agente');
+    resposta = { tipo: 'erro', texto: '⚠️ Apareceu uma pasta ".codex" dentro da minha pasta. Por segurança não respondo até alguém apagá-la.' };
+  } else {
+    const pedido = await montarPergunta([msg], 'painel do Escudeiro');
+    registrarDuplo('→ mensagem recebida (painel)', `→ 1 mensagem pelo painel (${pedido.pergunta.length} caracteres)`);
+    const inicio = Date.now();
+    const res = await pensar(pedido.pergunta, pedido.imagens, pedido.marca);
+    pontoDeQueda('pensou');
+    const seg = Math.round((Date.now() - inicio) / 1000);
+    if (res.perdeuFio) {
+      resposta = { tipo: 'erro', texto: 'Perdi o fio da nossa conversa (o histórico dela sumiu) 😕 Minha memória em arquivos continua aqui. Manda de novo?' };
+    } else if (res.codigo !== 0 || !res.resposta) {
+      registrarSo(`${NOME_MOTOR.toLowerCase()} falhou no painel (código ${res.codigo}, ${seg} s): ${semToken(res.saida).slice(-300).replace(/\s+/g, ' ')}`);
+      resposta = { tipo: 'erro', texto: '😕 Não consegui responder agora. O erro ficou anotado no registro da ponte.' };
+    } else {
+      // Envio de arquivo pede o "sim" da dona por BOTÃO no Telegram: no painel a marca só vira um aviso.
+      let texto = semToken(res.resposta);
+      const semMarca = texto.replace(MARCA_ENVIO, '');   // replace com /g não depende de lastIndex
+      if (semMarca !== texto) {
+        texto = semMarca.replace(/\n{3,}/g, '\n\n').trim() + '\n\n(📎 Eu queria te mandar um arquivo: por enquanto o envio de arquivo é só pelo Telegram.)';
+      }
+      resposta = { tipo: 'resposta', texto };
+      registrar(`← respondido no painel em ${seg} s`);
+    }
+  }
+  resposta.texto = textoParaPainel(resposta.texto);
+  // 4) o desfecho vai para o DIÁRIO antes de qualquer publicação (3 tentativas); 5) publica; o recibo encerra.
+  const turno = { fase: 'respondido', quando: item.quando, resposta, entrega: randomBytes(8).toString('hex'), publicacoes: 0 };
+  for (let tentativa = 1; ; tentativa++) {
+    try { gravarTurno(id, turno); break; }
+    catch (e) {
+      if (tentativa >= 3) {
+        // disco cheio/indisponível: a resposta não tem onde morar. O turno fica "aceito" e, quando o disco
+        // voltar, a dona recebe o aviso de incerteza (nada roda de novo). Nunca dois desfechos para um turno.
+        registrar(`painel: não consegui guardar o desfecho no diário (${e.code || e.message}); a dona vai receber o aviso de incerteza`);
+        return;
+      }
+      await dormir(1000);
+    }
+  }
+  pontoDeQueda('respondido');
+  publicarTurno({ ...turno, id });
 }
 
 // ── A PONTE ──────────────────────────────────────────────────────────────────
@@ -1801,9 +2431,19 @@ async function ligar() {
   let falhasSeguidas = 0;
   let escutando = false;
 
+  // Escudeiro 2.0: caixa do painel (opcional). Com ela ligada, a espera no Telegram cai de 50 s para
+  // 4 s, para a mensagem do painel não esperar; as duas entram na MESMA fila, uma de cada vez.
+  if (PAINEL_CAIXA) {
+    const motivo = conferirCaixaPainel();
+    PAINEL_OK = !motivo;
+    registrar(PAINEL_OK ? 'caixa do painel ligada' : `caixa do painel DESLIGADA: ${motivo}`);
+  }
   for (;;) {
-    const chegou = await buscar(escutando ? 50 : 1);   // a 1ª busca é curta: o PONTE-PRONTA sai logo
-    if (!chegou || chegou.length === 0) continue;
+    // A barreira do painel vem ANTES de buscar no Telegram: nenhuma mensagem do Telegram fica "na mão" (offset já
+    // avançado) enquanto se espera um /nova pendente do painel terminar.
+    await esperarBarreiraPainel();
+    const chegou = await buscar(escutando ? (PAINEL_OK ? 4 : 50) : 1);   // a 1ª busca é curta: o PONTE-PRONTA sai logo
+    if (!chegou || chegou.length === 0) { await processarPainel(); continue; }
     // Juntar as mensagens picadas: depois da primeira, continua escutando até
     // passar JANELA_SEG segundos sem mensagem nova (ou o lote encher).
     const atualizacoes = [...chegou];
@@ -1862,6 +2502,7 @@ async function ligar() {
       }
     }
     for (const chat of [...pendentes.keys()]) await despachar(chat);
+    await processarPainel();
   }
 }
 

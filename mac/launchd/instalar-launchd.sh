@@ -526,8 +526,22 @@ for alvo in [instalado, ferr, conf_inst] + [os.path.join(ferr, n) for n in COPIA
 destravar(instalado)
 os.makedirs(ferr, exist_ok=True)
 for nome in COPIAR:
-    shutil.copyfile(os.path.join(origem, nome), os.path.join(ferr, nome))
-    os.chmod(os.path.join(ferr, nome), 0o500)
+    # Revisor r90: nunca copiar POR CIMA do script que o launchd usa. Reinstalação interrompida no meio
+    # deixaria o script truncado. Copia para um temporário exclusivo, ajusta a permissão e troca de uma vez.
+    fd_tmp, scr_tmp = tempfile.mkstemp(prefix=".%s." % nome, dir=ferr)
+    try:
+        with os.fdopen(fd_tmp, "wb") as f, open(os.path.join(origem, nome), "rb") as o:
+            shutil.copyfileobj(o, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(scr_tmp, 0o500)
+        os.replace(scr_tmp, os.path.join(ferr, nome))
+    except BaseException:
+        try:
+            os.unlink(scr_tmp)
+        except FileNotFoundError:
+            pass
+        raise
 # Temporário EXCLUSIVO desta execução (mkstemp), na mesma pasta, trocado de uma vez com os.replace.
 fd_tmp, conf_tmp = tempfile.mkstemp(prefix=".conf.", dir=instalado)
 with os.fdopen(fd_tmp, "w", encoding="utf-8") as f:
